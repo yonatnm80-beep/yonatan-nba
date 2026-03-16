@@ -1,172 +1,118 @@
 <!DOCTYPE html>
-<html lang="he" dir="rtl">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BetStats – ניתוח סטטיסטי לספורט</title>
+  <title>🏀 HoopStats – NBA Live</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
 
-<!-- ─── HEADER ──────────────────────────────────────────────────────────────── -->
-<header>
+<!-- ─── HEADER ─────────────────────────────────────────────────────────────── -->
+<header class="app-header">
   <div class="header-inner">
-
-    <!-- Logo (SVG inline – no extra request) -->
-    <div class="logo" title="BetStats">
-      <svg class="logo-svg" viewBox="0 0 44 44" xmlns="http://www.w3.org/2000/svg">
-        <defs>
-          <linearGradient id="lg" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%"   stop-color="#6c63ff"/>
-            <stop offset="100%" stop-color="#00d084"/>
-          </linearGradient>
-        </defs>
-        <!-- Shield -->
-        <path d="M22 2 L40 9 L40 24 C40 33 31.5 39.5 22 42 C12.5 39.5 4 33 4 24 L4 9 Z" fill="url(#lg)"/>
-        <!-- Bar chart bars -->
-        <rect x="10" y="27" width="5" height="9"  fill="white" rx="1.5" opacity="0.95"/>
-        <rect x="17" y="20" width="5" height="16" fill="white" rx="1.5" opacity="0.95"/>
-        <rect x="24" y="14" width="5" height="22" fill="white" rx="1.5" opacity="0.95"/>
-        <rect x="31" y="22" width="5" height="14" fill="white" rx="1.5" opacity="0.95"/>
-        <!-- Trend line -->
-        <polyline points="12.5,26 19.5,19 26.5,13 33.5,21"
-          stroke="white" stroke-width="1.8" fill="none"
-          stroke-linecap="round" stroke-linejoin="round" opacity="0.55"/>
+    <div class="logo-wrap">
+      <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
+        <circle cx="20" cy="20" r="19" fill="#F4821F"/>
+        <path d="M1 20 Q9 12 20 20 Q31 28 39 20" stroke="#7A3C00" stroke-width="2" fill="none"/>
+        <path d="M1 20 Q9 28 20 20 Q31 12 39 20" stroke="#7A3C00" stroke-width="2" fill="none"/>
+        <line x1="20" y1="1" x2="20" y2="39" stroke="#7A3C00" stroke-width="2"/>
+        <path d="M6 8 Q20 20 34 8"  stroke="#7A3C00" stroke-width="1.5" fill="none"/>
+        <path d="M6 32 Q20 20 34 32" stroke="#7A3C00" stroke-width="1.5" fill="none"/>
       </svg>
-      <div>
-        <div class="logo-title">BetStats</div>
-        <div class="logo-sub">ניתוח סטטיסטי לספורט</div>
+      <div class="logo-text">
+        <span class="logo-main">HoopStats</span>
+        <span class="logo-sub">NBA Live · 2025-26</span>
       </div>
     </div>
 
-    <!-- Search bar -->
-    <div class="search-wrap" id="search-wrap">
-      <div class="search-box">
-        <span class="search-icon">🔍</span>
-        <input
-          type="text"
-          id="search-input"
-          placeholder="חפש קבוצה, שחקן או ליגה…"
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <button class="search-clear hidden" id="search-clear">✕</button>
-      </div>
-      <div class="search-results hidden" id="search-results"></div>
+    <div class="header-right">
+      <div id="live-ind" class="live-badge hidden"><span class="live-pulse"></span>LIVE</div>
+      <div id="update-label" class="update-label">Loading…</div>
     </div>
-
-    <!-- Nav tabs -->
-    <nav class="nav-tabs" role="tablist">
-      <button class="tab active" data-tab="games"     role="tab">⚽ משחקים</button>
-      <button class="tab"        data-tab="standings" role="tab">📊 טבלאות</button>
-      <button class="tab"        data-tab="stats"     role="tab">📈 סטטיסטיקות</button>
-      <button class="tab"        data-tab="news"      role="tab">📰 חדשות</button>
-    </nav>
-
-    <!-- Date navigation -->
-    <div class="date-nav">
-      <button id="btn-prev"  title="יום קודם">◀</button>
-      <span   id="date-label">היום</span>
-      <button id="btn-next"  title="יום הבא">▶</button>
-      <button id="btn-today" title="חזור להיום">⟳</button>
-    </div>
-
-    <!-- Live indicator -->
-    <div class="live-ind hidden" id="live-ind" title="עדכון אוטומטי פעיל">
-      <span class="live-dot"></span>
-      <span class="live-text">LIVE</span>
-    </div>
-
   </div>
 </header>
 
-<!-- ─── MAIN ────────────────────────────────────────────────────────────────── -->
-<main>
+<!-- ─── TAB NAV ────────────────────────────────────────────────────────────── -->
+<nav class="tab-nav">
+  <button class="tab active" data-tab="scoreboard">🏀 Scoreboard</button>
+  <button class="tab"        data-tab="standings">🏆 Standings</button>
+  <button class="tab"        data-tab="leaders">🔥 Leaders</button>
+  <button class="tab"        data-tab="teams">🏟️ Teams</button>
+  <button class="tab"        data-tab="players">🔍 Players</button>
+  <button class="tab"        data-tab="news">📰 News</button>
+</nav>
 
-  <!-- Last-updated bar -->
-  <div class="update-bar" id="update-bar">
-    <span id="update-label">⏳ טוען נתונים…</span>
-    <button id="btn-refresh" title="רענן עכשיו">↻ רענן</button>
-  </div>
+<!-- ─── MAIN ───────────────────────────────────────────────────────────────── -->
+<main class="main-content">
 
-  <!-- Disclaimer -->
-  <div class="disclaimer">
-    <span>⚠️</span>
-    <span>האתר מציג נתונים סטטיסטיים בלבד. אין להתייחס לתוכן כהמלצה פיננסית. שחקו בצורה אחראית.</span>
-  </div>
-
-  <!-- ── GAMES ─────────────────────────────────────────────────────────────── -->
-  <section id="tab-games" class="tab-content active">
-    <div class="section-header">
-      <h2>משחקים</h2>
-      <div class="section-controls">
-        <select id="sport-filter">
-          <option value="">כל הספורט</option>
-          <option value="1">⚽ כדורגל</option>
-          <option value="2">🏀 כדורסל</option>
-          <option value="3">🎾 טניס</option>
-          <option value="4">🏒 הוקי קרח</option>
-          <option value="5">🏈 פוטבול אמריקאי</option>
-          <option value="6">⚾ בייסבול</option>
-          <option value="7">🏐 כדורעף</option>
-          <option value="8">🏉 רוגבי</option>
-          <option value="24">🏏 קריקט</option>
-          <option value="17">🏓 פינג פונג</option>
-          <option value="14">🏊 שחייה</option>
-          <option value="19">🥊 אגרוף / MMA</option>
-        </select>
-        <label class="toggle-label">
-          <input type="checkbox" id="live-only" />
-          <span>חיים בלבד</span>
-        </label>
-      </div>
+  <!-- SCOREBOARD -->
+  <section id="tab-scoreboard" class="tab-content active">
+    <div class="date-bar">
+      <button id="btn-prev"    class="date-btn">‹</button>
+      <button id="btn-today"   class="date-btn today-btn">Today</button>
+      <span   id="date-label"  class="date-label"></span>
+      <button id="btn-next"    class="date-btn">›</button>
+      <button id="btn-refresh" class="refresh-btn" title="Refresh">↻</button>
     </div>
-    <div id="games-container"><div class="skeleton-block"></div></div>
+    <div id="scoreboard-container" class="scoreboard-grid"></div>
   </section>
 
-  <!-- ── STANDINGS ──────────────────────────────────────────────────────────── -->
+  <!-- STANDINGS -->
   <section id="tab-standings" class="tab-content">
-    <div class="section-header">
-      <h2>טבלאות ליגות</h2>
-      <select id="league-select"></select>
+    <div class="conf-toggle">
+      <button id="conf-east" class="conf-btn active" onclick="showConf('East')">🏅 Eastern</button>
+      <button id="conf-west" class="conf-btn"        onclick="showConf('West')">🏅 Western</button>
     </div>
-    <div id="standings-container"><div class="skeleton-block"></div></div>
+    <div id="standings-container"></div>
   </section>
 
-  <!-- ── STATS ─────────────────────────────────────────────────────────────── -->
-  <section id="tab-stats" class="tab-content">
-    <div class="section-header">
-      <h2>סטטיסטיקות</h2>
-      <div style="display:flex;gap:10px;align-items:center">
-        <select id="stats-league-select"></select>
-        <select id="stat-type-select">
-          <option value="2">⚽ מלכי שערים</option>
-          <option value="1">🎯 בישולים</option>
-          <option value="3">🟨 כרטיסים צהובים</option>
-          <option value="4">🟥 כרטיסים אדומים</option>
-        </select>
+  <!-- LEADERS -->
+  <section id="tab-leaders" class="tab-content">
+    <div class="stat-pills">
+      <button class="stat-pill active" data-stat="PTS"    onclick="setLeaderStat(this,'PTS')">🔥 Points</button>
+      <button class="stat-pill"        data-stat="REB"    onclick="setLeaderStat(this,'REB')">💪 Rebounds</button>
+      <button class="stat-pill"        data-stat="AST"    onclick="setLeaderStat(this,'AST')">🎯 Assists</button>
+      <button class="stat-pill"        data-stat="STL"    onclick="setLeaderStat(this,'STL')">🫳 Steals</button>
+      <button class="stat-pill"        data-stat="BLK"    onclick="setLeaderStat(this,'BLK')">🚫 Blocks</button>
+      <button class="stat-pill"        data-stat="FG3M"   onclick="setLeaderStat(this,'FG3M')">🎯 3-Pointers</button>
+      <button class="stat-pill"        data-stat="FG_PCT" onclick="setLeaderStat(this,'FG_PCT')">⚡ FG%</button>
+      <button class="stat-pill"        data-stat="FT_PCT" onclick="setLeaderStat(this,'FT_PCT')">🎪 FT%</button>
+    </div>
+    <div id="leaders-container"></div>
+  </section>
+
+
+  <!-- TEAMS -->
+  <section id="tab-teams" class="tab-content">
+    <div id="teams-container" class="teams-grid"></div>
+  </section>
+
+  <!-- PLAYERS -->
+  <section id="tab-players" class="tab-content">
+    <div class="player-search-wrap">
+      <div class="player-search-box">
+        <span>🔍</span>
+        <input id="player-search-input" type="text" placeholder="Search any NBA player by name…" autocomplete="off" spellcheck="false" />
+        <span id="player-search-spinner" class="hidden">⏳</span>
       </div>
     </div>
-    <div id="stats-container"><div class="skeleton-block"></div></div>
+    <div id="players-container" class="players-grid"></div>
   </section>
 
-  <!-- ── NEWS ──────────────────────────────────────────────────────────────── -->
+  <!-- NEWS -->
   <section id="tab-news" class="tab-content">
-    <div class="section-header">
-      <h2>חדשות ספורט</h2>
-      <span class="source-badge">📡 sport5.co.il</span>
-    </div>
-    <div id="news-container"><div class="skeleton-block"></div></div>
+    <div id="news-container" class="news-grid"></div>
   </section>
 
 </main>
 
-<!-- ─── MAIN MODAL (game / player / team / search result) ───────────────────── -->
-<div id="modal" class="modal hidden" role="dialog" aria-modal="true">
-  <div class="modal-backdrop" id="modal-backdrop"></div>
-  <div class="modal-box">
-    <button class="modal-close" id="modal-close" aria-label="סגור">✕</button>
-    <div id="modal-body"></div>
+<!-- ─── MODAL ──────────────────────────────────────────────────────────────── -->
+<div id="modal" class="modal hidden">
+  <div id="modal-backdrop" class="modal-backdrop"></div>
+  <div class="modal-panel">
+    <button id="modal-close" class="modal-close">✕</button>
+    <div id="modal-body" class="modal-body"></div>
   </div>
 </div>
 

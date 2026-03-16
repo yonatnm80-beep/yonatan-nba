@@ -1,688 +1,898 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   BetStats  –  Frontend
-   Games:     365scores API  (447+ live games per day, all sports)
-   Standings: ESPN public API (all major leagues, no auth needed)
-   Search:    365scores search
-   News:      sport5.co.il scraper
+   HoopStats – NBA Frontend
+   Data sources (all via local proxy):
+     • NBA CDN          – live scoreboard, box scores
+     • ESPN API         – standings, stat leaders, teams, rosters, news, schedule
+     • ESPN Core API    – player profiles, season leaders
+     • Ball Don't Lie   – quarter-by-quarter scores
 ═══════════════════════════════════════════════════════════════════════════ */
-
-// ─── LEAGUES (ESPN code → display info) ──────────────────────────────────────
-const LEAGUES = [
-  { id:'soccer/eng.1',       name:'Premier League',          flag:'🏴󠁧󠁢󠁥󠁮󠁧󠁿' },
-  { id:'soccer/esp.1',       name:'La Liga',                 flag:'🇪🇸' },
-  { id:'soccer/ger.1',       name:'Bundesliga',              flag:'🇩🇪' },
-  { id:'soccer/ita.1',       name:'Serie A',                 flag:'🇮🇹' },
-  { id:'soccer/fra.1',       name:'Ligue 1',                 flag:'🇫🇷' },
-  { id:'soccer/uefa.champions', name:'Champions League',     flag:'⭐' },
-  { id:'soccer/uefa.europa', name:'Europa League',           flag:'🟠' },
-  { id:'soccer/ned.1',       name:'Eredivisie',              flag:'🇳🇱' },
-  { id:'soccer/por.1',       name:'Primeira Liga',           flag:'🇵🇹' },
-  { id:'soccer/isr.1',       name:'ליגת העל',                 flag:'🇮🇱' },
-  { id:'basketball/nba',     name:'NBA',                     flag:'🏀' },
-];
-
-// ─── SPORT ICONS ─────────────────────────────────────────────────────────────
-const SPORT_ICON = { 1:'⚽',2:'🏀',3:'🎾',4:'🏒',5:'🏈',6:'⚾',7:'⚾',8:'🏐',default:'🏆' };
-const sportIcon  = id => SPORT_ICON[id] || SPORT_ICON.default;
-
-// ─── IMAGE HELPERS (365scores CDN) ───────────────────────────────────────────
-const teamImg  = (id,ver) => id ? `/api/img/team/${id}/${ver||1}`        : null;
-const playerImg= (id,ver) => id ? `/api/img/player/${id}/${ver||1}`      : null;
-const compImg  = (id,ver) => id ? `/api/img/competition/${id}/${ver||1}` : null;
-
-function imgHtml(src, alt, cls, phClass, phContent='') {
-  const ph = `<div class="${phClass}" style="display:none">${phContent||alt?.[0]||'?'}</div>`;
-  if (!src) return `<div class="${phClass}">${phContent||alt?.[0]||'?'}</div>`;
-  return `<img class="${cls}" src="${src}" alt="${alt}" loading="lazy"
-    onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">${ph}`;
-}
+'use strict';
 
 // ─── STATE ────────────────────────────────────────────────────────────────────
 const S = {
-  date: new Date(),
-  tab:  'games',
-  sportFilter: '',
-  liveOnly:    false,
-  gamesData:   null,
-  leagueId:    LEAGUES[0].id,
-  statsLeagueId: LEAGUES[0].id,
-  statTypeId:  'goals',
-  lastUpdate:  null,
+  date         : new Date().toISOString().slice(0, 10),
+  activeTab    : 'scoreboard',
+  leaderStat   : 'PTS',
+  confView     : 'East',
+  standingsData: null,
+  espnByTri    : {},   // homeTri → { broadcast, venue, espnId }
+  bdlByTri     : {},   // homeTri → bdl game object (quarter scores)
+  sseSource    : null,
 };
 
-// ─── UTILS ───────────────────────────────────────────────────────────────────
-const pad = n => String(n).padStart(2,'0');
-const fmtDateParam  = d => `${pad(d.getDate())}/${pad(d.getMonth()+1)}/${d.getFullYear()}`;
-const fmtDateLabel  = d => {
-  const t=new Date(),y=new Date(t),tm=new Date(t);
-  y.setDate(t.getDate()-1); tm.setDate(t.getDate()+1);
-  const same=(a,b)=>a.toDateString()===b.toDateString();
-  if(same(d,t))  return 'היום';
-  if(same(d,y))  return 'אתמול';
-  if(same(d,tm)) return 'מחר';
-  return `${pad(d.getDate())}/${pad(d.getMonth()+1)}/${d.getFullYear()}`;
-};
-const esc = s => (s||'').replace(/'/g,"\\'").replace(/"/g,'\\"');
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+const $ = id => document.getElementById(id);
 
-async function api(url) {
-  const r = await fetch(url);
+function spinner() {
+  return '<div class="spinner-wrap"><div class="spinner"></div></div>';
+}
+function empty(icon, msg) {
+  return `<div class="empty-state"><div class="icon">${icon}</div><p>${msg}</p></div>`;
+}
+function fmtDate(iso) {
+  const d = new Date(iso + 'T12:00:00');
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+function addDays(iso, n) {
+  const d = new Date(iso + 'T12:00:00');
+  d.setDate(d.getDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+function toast(msg, dur = 3000) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add('hidden'), dur);
+}
+function showModal(html) {
+  $('modal-body').innerHTML = html;
+  $('modal').classList.remove('hidden');
+}
+function closeModal() {
+  $('modal').classList.add('hidden');
+  $('modal-body').innerHTML = '';
+}
+async function api(path) {
+  const r = await fetch(path);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
 
-function setStatus(txt) {
-  const el = document.getElementById('update-label');
-  if (el) el.textContent = txt;
+// NBA team logo from CDN (no registration needed)
+function logoUrl(tricode) {
+  return `https://cdn.nba.com/logos/nba/${triToId(tricode)}/global/L/logo.svg`;
+}
+function playerImg(personId) {
+  return `https://cdn.nba.com/headshots/nba/latest/1040x760/${personId}.png`;
 }
 
-function toast(msg, ms=3000) {
-  const el = document.getElementById('toast');
-  el.textContent=msg; el.classList.remove('hidden');
-  setTimeout(()=>el.classList.add('hidden'), ms);
-}
+// Tricode → ESPN-style team ID map (used only for logos)
+const TRI_ID = {
+  ATL:1610612737,BOS:1610612738,CLE:1610612739,NOP:1610612740,CHI:1610612741,
+  DAL:1610612742,DEN:1610612743,GSW:1610612744,HOU:1610612745,IND:1610612754,
+  LAC:1610612746,LAL:1610612747,MIA:1610612748,MIL:1610612749,MIN:1610612750,
+  BKN:1610612751,NYK:1610612752,ORL:1610612753,PHI:1610612755,PHX:1610612756,
+  POR:1610612757,SAC:1610612758,SAS:1610612759,OKC:1610612760,TOR:1610612761,
+  UTA:1610612762,MEM:1610612763,WAS:1610612764,DET:1610612765,CHA:1610612766,
+};
+function triToId(tri) { return TRI_ID[tri] || ''; }
 
-// ─── INIT ─────────────────────────────────────────────────────────────────────
-document.addEventListener('DOMContentLoaded', () => {
-  // Tab buttons
-  document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
-
-  // Date nav
-  document.getElementById('btn-prev').addEventListener('click',  ()=>shiftDate(-1));
-  document.getElementById('btn-next').addEventListener('click',  ()=>shiftDate(+1));
-  document.getElementById('btn-today').addEventListener('click', ()=>{ S.date=new Date(); updateDateLabel(); loadGames(); });
-  document.getElementById('btn-refresh').addEventListener('click',()=>{ if(S.tab==='games') loadGames(); else if(S.tab==='standings') loadStandings(); else if(S.tab==='stats') loadStats(); else loadNews(); });
-
-  // Filters
-  document.getElementById('sport-filter').addEventListener('change', e=>{ S.sportFilter=e.target.value; renderGames(); });
-  document.getElementById('live-only').addEventListener('change',    e=>{ S.liveOnly=e.target.checked;  renderGames(); });
-  document.getElementById('league-select').addEventListener('change',      e=>{ S.leagueId=e.target.value;      loadStandings(); });
-  document.getElementById('stats-league-select').addEventListener('change',e=>{ S.statsLeagueId=e.target.value; loadStats(); });
-  document.getElementById('stat-type-select').addEventListener('change',   e=>{ S.statTypeId=e.target.value;    loadStats(); });
-
-  // Modal
-  document.getElementById('modal-close').addEventListener('click',  closeModal);
-  document.getElementById('modal-backdrop').addEventListener('click',closeModal);
-  document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeModal(); });
-
-  // Populate league selects
-  const opts = LEAGUES.map(l=>`<option value="${l.id}">${l.flag} ${l.name}</option>`).join('');
-  document.getElementById('league-select').innerHTML = opts;
-  document.getElementById('stats-league-select').innerHTML = opts;
-
-  initSearch();
-  updateDateLabel();
-  loadGames();
-  startSSE();
+// ─── TABS ─────────────────────────────────────────────────────────────────────
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(s => s.classList.remove('active'));
+    btn.classList.add('active');
+    $(`tab-${btn.dataset.tab}`).classList.add('active');
+    S.activeTab = btn.dataset.tab;
+    if (btn.dataset.tab === 'standings' && !S.standingsData) loadStandings();
+    if (btn.dataset.tab === 'leaders')   loadLeaders(S.leaderStat);
+    if (btn.dataset.tab === 'teams')     loadTeams();
+    if (btn.dataset.tab === 'news')      loadNews();
+    if (btn.dataset.tab === 'players')   initPlayers();
+  });
 });
 
-function shiftDate(d) { S.date.setDate(S.date.getDate()+d); updateDateLabel(); if(S.tab==='games') loadGames(); }
-function updateDateLabel() { document.getElementById('date-label').textContent = fmtDateLabel(S.date); }
+// ─── SCOREBOARD ───────────────────────────────────────────────────────────────
+$('btn-prev').addEventListener('click',    () => { S.date = addDays(S.date, -1); loadScoreboard(); });
+$('btn-next').addEventListener('click',    () => { S.date = addDays(S.date,  1); loadScoreboard(); });
+$('btn-today').addEventListener('click',   () => { S.date = new Date().toISOString().slice(0, 10); loadScoreboard(); });
+$('btn-refresh').addEventListener('click', () => loadScoreboard());
 
-// ─── SSE ─────────────────────────────────────────────────────────────────────
-function startSSE() {
-  if (!window.EventSource) return;
-  const es = new EventSource('/api/events');
-  es.onopen = ()=>document.getElementById('live-ind').classList.remove('hidden');
-  es.onerror= ()=>document.getElementById('live-ind').classList.add('hidden');
-  es.onmessage = e => {
-    try {
-      const msg = JSON.parse(e.data);
-      if (msg.type==='allGames' && S.tab==='games') {
-        S.gamesData = { ...S.gamesData, games: msg.games };
-        renderGames();
-        const live = msg.games.filter(g=>g.statusGroup===2).length;
-        setStatus(`⚡ עדכון אוטומטי · ${live} משחקים חיים`);
-        if (live>0) toast(`🔴 ${live} משחקים חיים כרגע`);
-      }
-    } catch(_) {}
-  };
-}
-
-// ─── TAB SWITCHING ────────────────────────────────────────────────────────────
-function switchTab(tab) {
-  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.tab===tab));
-  document.querySelectorAll('.tab-content').forEach(s=>s.classList.toggle('active', s.id===`tab-${tab}`));
-  S.tab = tab;
-  if (tab==='games')     loadGames();
-  if (tab==='standings') loadStandings();
-  if (tab==='stats')     loadStats();
-  if (tab==='news')      loadNews();
-}
-
-// ─── GAMES ────────────────────────────────────────────────────────────────────
-async function loadGames(silent=false) {
-  const c = document.getElementById('games-container');
-  if (!silent) c.innerHTML = '<div class="skeleton-block"></div>';
-  setStatus('⏳ טוען משחקים…');
+async function loadScoreboard() {
+  $('date-label').textContent = fmtDate(S.date);
+  const container = $('scoreboard-container');
+  container.innerHTML = spinner();
   try {
-    const d = fmtDateParam(S.date);
-    const data = await api(`/api/games?date=${encodeURIComponent(d)}`);
-    S.gamesData = data;
-    S.lastUpdate = new Date();
-    const live = (data.games||[]).filter(g=>g.statusGroup===2).length;
-    setStatus(`✅ עודכן ${pad(S.lastUpdate.getHours())}:${pad(S.lastUpdate.getMinutes())} · ${(data.games||[]).length} משחקים · ${live} חיים`);
-    if (live>0) document.getElementById('live-ind').classList.remove('hidden');
-    renderGames();
-  } catch(e) {
-    c.innerHTML=`<div class="error-state"><span class="emoji">❌</span>שגיאה בטעינת משחקים<br><small>${e.message}</small></div>`;
-    setStatus('❌ שגיאה');
+    // Fetch NBA CDN (scores), ESPN (broadcasts) and BDL (quarter scores) in parallel
+    const [nbaData, espnData, bdlData] = await Promise.allSettled([
+      api(`/api/nba/scoreboard?date=${S.date}`),
+      api(`/api/espn/scoreboard?date=${S.date}`),
+      api(`/api/bdl/games?date=${S.date}`),
+    ]);
+
+    // Build ESPN enrichment map keyed by home team abbreviation
+    S.espnByTri = {};
+    if (espnData.status === 'fulfilled') {
+      (espnData.value.events || []).forEach(ev => {
+        const comp = ev.competitions?.[0];
+        if (!comp) return;
+        const homeComp = comp.competitors?.find(c => c.homeAway === 'home');
+        const homeTri  = homeComp?.team?.abbreviation || '';
+        const broadcast = comp.broadcasts?.[0]?.names?.[0] || '';
+        const venue     = comp.venue?.fullName || '';
+        const espnId    = ev.id || '';
+        if (homeTri) S.espnByTri[homeTri] = { broadcast, venue, espnId };
+      });
+    }
+
+    // Build BDL quarter-scores map keyed by home team abbreviation
+    S.bdlByTri = {};
+    if (bdlData.status === 'fulfilled') {
+      (bdlData.value.data || []).forEach(g => {
+        const tri = g.home_team?.abbreviation || '';
+        if (tri) S.bdlByTri[tri] = g;
+      });
+    }
+
+    const games = nbaData.status === 'fulfilled' ? extractGames(nbaData.value) : [];
+    renderScoreboard(games, container);
+    $('update-label').textContent = 'Updated ' + new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  } catch (e) {
+    container.innerHTML = empty('🏀', `Could not load games: ${e.message}`);
   }
 }
 
-function renderGames() {
-  const c = document.getElementById('games-container');
-  if (!S.gamesData) return;
-  let games = S.gamesData.games || [];
+function extractGames(data) {
+  // NBA CDN format: data.scoreboard.games
+  if (data.scoreboard?.games) return data.scoreboard.games;
+  // ESPN scoreboard format (historical): data.events[]
+  if (data.events) {
+    return data.events.map(ev => {
+      const comp     = ev.competitions?.[0] || {};
+      const homeComp = comp.competitors?.find(c => c.homeAway === 'home') || {};
+      const awayComp = comp.competitors?.find(c => c.homeAway === 'away') || {};
+      const st       = comp.status?.type || {};
+      const gameStatus = st.completed ? 3 : (st.name?.includes('IN_PROGRESS') ? 2 : 1);
+      return {
+        gameId        : ev.id,
+        gameStatus,
+        gameStatusText: st.shortDetail || st.description || '',
+        gameEt        : ev.date ? new Date(ev.date).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : '',
+        arenaName     : comp.venue?.fullName || '',
+        homeTeam: {
+          teamTricode: homeComp.team?.abbreviation || '',
+          score      : homeComp.score != null ? +homeComp.score : '',
+          wins: null, losses: null,
+        },
+        awayTeam: {
+          teamTricode: awayComp.team?.abbreviation || '',
+          score      : awayComp.score != null ? +awayComp.score : '',
+          wins: null, losses: null,
+        },
+      };
+    });
+  }
+  return data.games || [];
+}
 
-  if (!games.length) { c.innerHTML='<div class="empty-state"><span class="emoji">🏟️</span>אין משחקים בתאריך זה.</div>'; return; }
-  if (S.sportFilter) games = games.filter(g=>String(g.sportId)===S.sportFilter);
-  if (S.liveOnly)    games = games.filter(g=>g.statusGroup===2);
-  if (!games.length) { c.innerHTML='<div class="empty-state"><span class="emoji">🔍</span>אין משחקים לפי הסינון.</div>'; return; }
+function renderScoreboard(games, container) {
+  if (!games.length) {
+    container.innerHTML = empty('📅', 'No games scheduled for this date.');
+    $('live-ind').classList.add('hidden');
+    return;
+  }
 
-  // group by competition
-  const groups = {};
-  games.forEach(g=>{
-    const k = g.competitionDisplayName || g.competition?.name || 'אחר';
-    if (!groups[k]) groups[k]={ games:[], sportId:g.sportId, compId:g.competitionId, compVer:g.competition?.imageVersion };
-    groups[k].games.push(g);
+  let hasLive = false;
+  container.innerHTML = '';
+
+  games.forEach(g => {
+    const gameId   = g.gameId || g.gameID;
+    const status   = g.gameStatus || 1;  // 1=pre, 2=live, 3=final
+    const statusTxt = g.gameStatusText || '';
+    const home     = g.homeTeam || {};
+    const away     = g.awayTeam || {};
+    const hScore   = home.score ?? '';
+    const aScore   = away.score ?? '';
+    const hTri     = home.teamTricode || home.teamAbbreviation || '';
+    const aTri     = away.teamTricode || away.teamAbbreviation || '';
+    const hRec     = home.wins != null ? `${home.wins}-${home.losses}` : '';
+    const aRec     = away.wins != null ? `${away.wins}-${away.losses}` : '';
+    const isLive   = status === 2;
+    const isFinal  = status === 3;
+    if (isLive) hasLive = true;
+
+    const hWin = isFinal && hScore > aScore;
+    const aWin = isFinal && aScore > hScore;
+
+    const statusHtml = isLive
+      ? `<span class="game-status gs-live">● ${statusTxt || 'LIVE'}</span>`
+      : isFinal
+        ? `<span class="game-status gs-final">FINAL</span>`
+        : `<span class="game-status gs-pre">${statusTxt || 'Scheduled'}</span>`;
+
+    const hLogoUrl = logoUrl(hTri);
+    const aLogoUrl = logoUrl(aTri);
+
+    // ESPN enrichment for this game (matched by home tricode)
+    const espn      = S.espnByTri[hTri] || {};
+    const broadcast = espn.broadcast || '';
+    const venue     = espn.venue     || g.arenaName || '';
+    const espnId    = espn.espnId    || '';
+
+    const card = document.createElement('div');
+    card.className = `game-card${isLive ? ' is-live' : ''}`;
+    card.innerHTML = `
+      <div class="game-header">
+        ${statusHtml}
+        <span class="game-time">${g.gameEt || g.gameDateTimeEst || ''}</span>
+      </div>
+      <div class="team-row">
+        <div class="team-info">
+          <img class="team-logo" src="${aLogoUrl}" alt="${aTri}" onerror="this.style.display='none'">
+          <div>
+            <div class="team-tri">${aTri}</div>
+            ${aRec ? `<div class="team-rec">${aRec}</div>` : ''}
+          </div>
+        </div>
+        <span class="team-score${aWin ? ' winning' : ''}">${aScore !== '' ? aScore : '–'}</span>
+      </div>
+      <div class="team-row">
+        <div class="team-info">
+          <img class="team-logo" src="${hLogoUrl}" alt="${hTri}" onerror="this.style.display='none'">
+          <div>
+            <div class="team-tri">${hTri}</div>
+            ${hRec ? `<div class="team-rec">${hRec}</div>` : ''}
+          </div>
+        </div>
+        <span class="team-score${hWin ? ' winning' : ''}">${hScore !== '' ? hScore : '–'}</span>
+      </div>
+      <div class="game-footer">
+        <span>${venue}</span>
+        ${broadcast ? `<span class="broadcast-badge">📺 ${broadcast}</span>` : ''}
+      </div>
+    `;
+    const bdlGame = S.bdlByTri[hTri] || null;
+    card.addEventListener('click', () => openBoxScore(gameId, hTri, aTri, hScore, aScore, statusTxt, espnId, bdlGame));
+    container.appendChild(card);
   });
 
-  c.innerHTML = Object.entries(groups).map(([name,grp])=>{
-    const icon = sportIcon(grp.sportId);
-    const logo = grp.compId
-      ? `<img class="comp-logo" src="${compImg(grp.compId, grp.compVer)}" alt="${name}" loading="lazy" onerror="this.style.display='none'">`
-      : `<span class="comp-logo-placeholder">${icon}</span>`;
-    return `<div class="competition-group">
-      <div class="competition-header">
-        ${logo}
-        <span class="competition-name">${name}</span>
-        <span style="margin-right:auto;font-size:11px;color:var(--text-muted)">${grp.games.length}</span>
-      </div>
-      ${grp.games.map(renderGameCard).join('')}
-    </div>`;
-  }).join('');
+  $('live-ind').classList.toggle('hidden', !hasLive);
 }
 
-function renderGameCard(g) {
-  const home=g.homeCompetitor, away=g.awayCompetitor;
-  const isLive=g.statusGroup===2, isDone=g.statusGroup===4;
+// ─── BOX SCORE MODAL ──────────────────────────────────────────────────────────
+let boxActiveTeam = 'home';
 
-  const hLogo = imgHtml(teamImg(home?.id,home?.imageVersion), home?.name||'H', 'team-logo','team-logo-ph', (home?.name||'H')[0]);
-  const aLogo = imgHtml(teamImg(away?.id,away?.imageVersion), away?.name||'A', 'team-logo','team-logo-ph', (away?.name||'A')[0]);
+async function openBoxScore(gameId, hTri, aTri, hScore, aScore, statusTxt, espnId = '', bdlGame = null) {
+  showModal(spinner());
+  try {
+    const [boxData, espnData] = await Promise.allSettled([
+      api(`/api/nba/boxscore/${gameId}`),
+      espnId ? api(`/api/espn/game/${espnId}`) : Promise.resolve(null),
+    ]);
 
-  let scoreHtml;
-  if (isLive||isDone) {
-    scoreHtml=`<div class="score-block"><span class="score">${home?.score??'-'}</span><span class="score-sep">:</span><span class="score">${away?.score??'-'}</span></div>`;
+    const box  = boxData.status === 'fulfilled' ? (boxData.value.game || boxData.value) : {};
+    const home = box.homeTeam || {};
+    const away = box.awayTeam || {};
+    const espn = espnData.status === 'fulfilled' ? espnData.value : null;
+
+    boxActiveTeam = 'home';
+    renderBoxModal(home, away, hTri, aTri, hScore, aScore, statusTxt, espn, bdlGame);
+  } catch (e) {
+    showModal(empty('🏀', `Box score not available: ${e.message}`));
+  }
+}
+
+function renderBoxModal(home, away, hTri, aTri, hScore, aScore, statusTxt, espn, bdlGame) {
+  const hLogoUrl = logoUrl(hTri);
+  const aLogoUrl = logoUrl(aTri);
+  const hName = home.teamName || home.teamCity || hTri;
+  const aName = away.teamName || away.teamCity || aTri;
+
+  // Build injury section from ESPN
+  const injHtml = buildInjurySection(espn);
+
+  // Build quarter scores table from BDL
+  const qHtml = buildQuarterTable(bdlGame, aTri, hTri);
+
+  const html = `
+    <div class="game-summary">
+      <div class="summary-team">
+        <img class="summary-logo" src="${aLogoUrl}" alt="${aTri}" onerror="this.style.display='none'">
+        <div class="summary-name">${aName}</div>
+      </div>
+      <div class="summary-center">
+        <div class="summary-score">${aScore} – ${hScore}</div>
+        <div class="summary-meta">${statusTxt}</div>
+      </div>
+      <div class="summary-team">
+        <img class="summary-logo" src="${hLogoUrl}" alt="${hTri}" onerror="this.style.display='none'">
+        <div class="summary-name">${hName}</div>
+      </div>
+    </div>
+    ${qHtml}
+    ${injHtml}
+    <div class="box-tabs" style="margin-top:16px">
+      <button class="box-tab active" id="tab-away-btn" onclick="switchBoxTab('away')">${aTri}</button>
+      <button class="box-tab"        id="tab-home-btn" onclick="switchBoxTab('home')">${hTri}</button>
+    </div>
+    <div id="box-table-wrap">${buildBoxTable(away)}</div>
+  `;
+
+  showModal(html);
+  $('modal-body')._home = home;
+  $('modal-body')._away = away;
+  $('modal-body')._hTri = hTri;
+  $('modal-body')._aTri = aTri;
+}
+
+function buildQuarterTable(bdlGame, aTri, hTri) {
+  if (!bdlGame) return '';
+  // BDL v1 structure: period scores are in periods[] array or direct fields
+  // Try both formats
+  const awayPeriods = bdlGame.scores?.away_team_quarters
+    || (bdlGame.away_team_quarters ? [bdlGame.away_team_quarters[0], bdlGame.away_team_quarters[1], bdlGame.away_team_quarters[2], bdlGame.away_team_quarters[3]] : null);
+  const homePeriods = bdlGame.scores?.home_team_quarters
+    || (bdlGame.home_team_quarters ? [bdlGame.home_team_quarters[0], bdlGame.home_team_quarters[1], bdlGame.home_team_quarters[2], bdlGame.home_team_quarters[3]] : null);
+
+  // BDL v1 actual format: periods is an array of {period, away_score, home_score}
+  const periods = bdlGame.periods || [];
+
+  let rows = '';
+  let aTotal = 0, hTotal = 0;
+
+  if (periods.length) {
+    const labels = ['Q1','Q2','Q3','Q4','OT1','OT2'];
+    const periodCols = periods.map((p, i) => {
+      const label = labels[i] || `OT${i-3}`;
+      const a = p.away_score ?? 0;
+      const h = p.home_score ?? 0;
+      aTotal += a;
+      hTotal += h;
+      const aWin = a > h ? ' class="winning-q"' : '';
+      const hWin = h > a ? ' class="winning-q"' : '';
+      return { label, a, h, aWin, hWin };
+    });
+
+    const headerCells = periodCols.map(c => `<th>${c.label}</th>`).join('') + '<th class="total-col">T</th>';
+    const awayRow = periodCols.map(c => `<td${c.aWin}>${c.a}</td>`).join('') + `<td class="total-col">${aTotal}</td>`;
+    const homeRow = periodCols.map(c => `<td${c.hWin}>${c.h}</td>`).join('') + `<td class="total-col">${hTotal}</td>`;
+
+    rows = `
+      <thead><tr><th>Team</th>${headerCells}</tr></thead>
+      <tbody>
+        <tr><td class="qt-team">${aTri}</td>${awayRow}</tr>
+        <tr><td class="qt-team">${hTri}</td>${homeRow}</tr>
+      </tbody>`;
+  } else if (awayPeriods && homePeriods) {
+    const labels = ['Q1','Q2','Q3','Q4'];
+    awayPeriods.forEach(v => aTotal += (v || 0));
+    homePeriods.forEach(v => hTotal += (v || 0));
+    const headerCells = labels.map(l => `<th>${l}</th>`).join('') + '<th class="total-col">T</th>';
+    const awayRow = awayPeriods.map((v, i) => {
+      const win = v > homePeriods[i] ? ' class="winning-q"' : '';
+      return `<td${win}>${v ?? 0}</td>`;
+    }).join('') + `<td class="total-col">${aTotal}</td>`;
+    const homeRow = homePeriods.map((v, i) => {
+      const win = v > awayPeriods[i] ? ' class="winning-q"' : '';
+      return `<td${win}>${v ?? 0}</td>`;
+    }).join('') + `<td class="total-col">${hTotal}</td>`;
+    rows = `
+      <thead><tr><th>Team</th>${headerCells}</tr></thead>
+      <tbody>
+        <tr><td class="qt-team">${aTri}</td>${awayRow}</tr>
+        <tr><td class="qt-team">${hTri}</td>${homeRow}</tr>
+      </tbody>`;
   } else {
-    const t=g.startTime?new Date(g.startTime):null;
-    scoreHtml=`<div class="score-block"><span class="score-time">${t?`${pad(t.getHours())}:${pad(t.getMinutes())}`:'--:--'}</span></div>`;
+    return '';
   }
 
-  const statusHtml = isLive
-    ? `<div class="game-status live-badge">🔴 ${g.shortStatusText||'חי'}</div>`
-    : isDone ? `<div class="game-status">✅ ${g.shortStatusText||'סיים'}</div>`
-    : `<div class="game-status">${g.shortStatusText||''}</div>`;
+  return `<div class="quarter-wrap"><table class="quarter-table">${rows}</table></div>`;
+}
 
-  // Quick pills
-  const pills=[];
-  if(isLive)  pills.push(`<span class="insight-pill pill-red">🔴 LIVE</span>`);
-  if(isDone)  pills.push(`<span class="insight-pill pill-green">✅ ${home?.score}:${away?.score}</span>`);
-  if(g.gameRound) pills.push(`<span class="insight-pill pill-gray">סיבוב ${g.gameRound}</span>`);
-  if(g.hasStats) pills.push(`<span class="insight-pill pill-blue">📊 סטטיסטיקות</span>`);
-  if(!pills.length) pills.push(`<span class="insight-pill pill-gray">לחץ לפרטים</span>`);
+function buildInjurySection(espn) {
+  if (!espn?.injuries?.length) return '';
+  const teams = espn.injuries.filter(t => t.injuries?.length);
+  if (!teams.length) return '';
 
-  return `<div class="game-card${isLive?' live':''}"
-    onclick="openGameModal(${g.id},'${esc(home?.name||'')}','${esc(away?.name||'')}',${home?.id||0},${away?.id||0},${home?.imageVersion||1},${away?.imageVersion||1})">
-    <div class="game-top">
-      ${statusHtml}
-      <div class="game-teams">
-        <div class="team-block">${hLogo}<span class="team-name">${home?.name||'ביתי'}</span></div>
-        ${scoreHtml}
-        <div class="team-block away">${aLogo}<span class="team-name">${away?.name||'אורח'}</span></div>
-      </div>
+  const injClass = s => {
+    const st = (s || '').toLowerCase();
+    if (st.includes('out'))        return 'inj-out';
+    if (st.includes('day-to-day')) return 'inj-dtd';
+    if (st.includes('probable'))   return 'inj-prob';
+    return 'inj-dtd';
+  };
+
+  return `<div class="injury-section">
+    <h4>🤕 Injury Report</h4>
+    <div class="injury-cols">
+      ${teams.slice(0, 2).map(t => `
+        <div>
+          <div class="injury-team-name">${t.team?.displayName || ''}</div>
+          ${t.injuries.map(inj => `
+            <div class="injury-player">
+              <span>${inj.athlete?.displayName || ''}</span>
+              <span class="injury-tag ${injClass(inj.status)}">${inj.status || ''}</span>
+            </div>`).join('')}
+        </div>`).join('')}
     </div>
-    <div class="game-insights">${pills.join('')}</div>
   </div>`;
 }
 
-// ─── GAME MODAL ───────────────────────────────────────────────────────────────
-async function openGameModal(gameId, homeName, awayName, homeId, awayId, homeVer, awayVer) {
-  const modal=document.getElementById('modal'), body=document.getElementById('modal-body');
-  modal.classList.remove('hidden');
-  body.innerHTML='<div class="skeleton-block" style="height:320px"></div>';
-  try {
-    const data = await api(`/api/game?gameId=${gameId}`);
-    body.innerHTML = buildGameModal(data.game, {homeName,awayName,homeId,awayId,homeVer,awayVer});
-  } catch(e) {
-    body.innerHTML=`<div class="error-state"><span class="emoji">❌</span>שגיאה בטעינת פרטי המשחק<br><small>${e.message}</small></div>`;
-  }
-}
+window.switchBoxTab = function(team) {
+  const mb = $('modal-body');
+  boxActiveTeam = team;
+  document.querySelectorAll('.box-tab').forEach(b => b.classList.remove('active'));
+  $(`tab-${team}-btn`).classList.add('active');
+  const data = team === 'home' ? mb._home : mb._away;
+  $('box-table-wrap').innerHTML = buildBoxTable(data);
+};
 
-function closeModal() { document.getElementById('modal').classList.add('hidden'); }
+function buildBoxTable(team) {
+  const players = team.players || [];
+  if (!players.length) return '<p style="color:var(--muted);padding:16px">No player data available.</p>';
 
-function buildGameModal(g, meta) {
-  if (!g) return `<div class="error-state"><span class="emoji">⚠️</span>לא נמצאו נתוני משחק</div>`;
-
-  const home = g.homeCompetitor, away = g.awayCompetitor;
-  const isLive=g.statusGroup===2, isDone=g.statusGroup===4;
-  const hName=home?.name||meta.homeName, aName=away?.name||meta.awayName;
-  const hLogo=teamImg(home?.id||meta.homeId, home?.imageVersion||meta.homeVer);
-  const aLogo=teamImg(away?.id||meta.awayId, away?.imageVersion||meta.awayVer);
-
-  // Header
-  let html=`<div class="modal-match-header">
-    <div class="modal-teams">
-      <div class="modal-team">
-        <img class="modal-team-logo" src="${hLogo}" alt="${hName}" onerror="this.src='';this.style.background='var(--bg4)'">
-        <div class="modal-team-name">${hName}</div>
-      </div>
-      <div class="modal-score">
-        ${(isDone||isLive)?`${home?.score??'-'}<small> : </small>${away?.score??'-'}`:'<small style="font-size:16px">טרם החל</small>'}
-      </div>
-      <div class="modal-team">
-        <img class="modal-team-logo" src="${aLogo}" alt="${aName}" onerror="this.src='';this.style.background='var(--bg4)'">
-        <div class="modal-team-name">${aName}</div>
-      </div>
-    </div>
-    <div class="modal-status">${isLive?`🔴 ${g.shortStatusText||'חי'}`:isDone?'תוצאה סופית':g.shortStatusText||''}</div>
-  </div>`;
-
-  // Halftime / stages
-  const stages = (g.stages||[]).filter(s=>s.id!==1);
-  if (stages.length && isDone) {
-    const stagePills = stages.map(s=>`<span class="insight-pill pill-gray">${s.shortName}: ${s.homeCompetitorScore??0}:${s.awayCompetitorScore??0}</span>`).join('');
-    html+=`<div style="margin-bottom:18px"><div class="game-insights">${stagePills}</div></div>`;
-  }
-
-  // Goal / card events
-  const events = g.events||[];
-  if (events.length) {
-    const homeEvents = events.filter(e=>e.competitorId===home?.id);
-    const awayEvents = events.filter(e=>e.competitorId===away?.id);
-    const memberMap  = {};
-    (g.members||[]).forEach(m=>memberMap[m.id]=m.name);
-
-    const eventTypeIcon = et => {
-      if(!et) return '⚽';
-      if(et.id===1) return et.subTypeId===2?'🅿️':'⚽';
-      if(et.id===2) return '🅾️'; // own goal
-      if(et.id===3) return '🟨'; // yellow card
-      if(et.id===4) return '🟥'; // red card
-      if(et.id===5) return '🔄'; // substitution
-      return '📌';
-    };
-
-    const renderEvents = evts => evts.map(e=>`
-      <div style="display:flex;align-items:center;gap:6px;padding:5px 0;border-bottom:1px solid var(--border);font-size:12px">
-        <span style="color:var(--text-muted);min-width:32px">${e.gameTimeDisplay||''}</span>
-        <span>${eventTypeIcon(e.eventType)}</span>
-        <span style="font-weight:600">${memberMap[e.playerId]||''}</span>
-        ${e.eventType?.subTypeName&&e.eventType.subTypeName!=='Field Goal'?`<span style="color:var(--text-muted)">(${e.eventType.subTypeName})</span>`:''}
-      </div>`).join('');
-
-    html+=`<div class="stat-bar-section"><h4>אירועי המשחק</h4>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
-        <div>
-          <div style="font-weight:700;font-size:12px;color:var(--blue);margin-bottom:8px">${hName}</div>
-          ${homeEvents.length?renderEvents(homeEvents):'<div style="color:var(--text-muted);font-size:12px">אין אירועים</div>'}
-        </div>
-        <div>
-          <div style="font-weight:700;font-size:12px;color:var(--red);margin-bottom:8px">${aName}</div>
-          ${awayEvents.length?renderEvents(awayEvents):'<div style="color:var(--text-muted);font-size:12px">אין אירועים</div>'}
-        </div>
-      </div>
-    </div>`;
-  } else if (isDone || isLive) {
-    html+=`<div style="padding:16px;background:var(--bg3);border-radius:var(--radius);text-align:center;color:var(--text-muted);font-size:13px;margin-bottom:18px">אין נתוני אירועים זמינים למשחק זה</div>`;
-  }
-
-  // Betting context based on score / stage
-  if (isDone) {
-    const total   = (home?.score??0)+(away?.score??0);
-    const chips   = [];
-    chips.push({val:total,  lbl:'סה"כ שערים',    cls: total>2?'':'warn' });
-    chips.push({val:home?.score>0&&away?.score>0?'כן':'לא', lbl:'שתי קבוצות הכניסו', cls: home?.score>0&&away?.score>0?'':''  });
-    chips.push({val:stages.find(s=>s.id===7)?`${stages.find(s=>s.id===7).homeCompetitorScore}:${stages.find(s=>s.id===7).awayCompetitorScore}`:'—', lbl:'תוצאה בהפסקה',cls:''});
-
-    html+=`<div class="insights-section"><h4>📊 ניתוח המשחק</h4>
-      <div class="insights-grid">
-        ${chips.map(c=>`<div class="insight-card ${c.cls}"><div class="ic-value">${c.val}</div><div class="ic-label">${c.lbl}</div></div>`).join('')}
-      </div></div>`;
-  }
-
-  // Venue
-  if (g.venue?.name) {
-    html+=`<div style="font-size:12px;color:var(--text-muted);margin-top:14px">📍 ${g.venue.name}${g.venue.cityName?', '+g.venue.cityName:''}</div>`;
-  }
-
-  return html;
-}
-
-// ─── STANDINGS (ESPN) ─────────────────────────────────────────────────────────
-async function loadStandings() {
-  const id = S.leagueId || LEAGUES[0].id;
-  const c  = document.getElementById('standings-container');
-  c.innerHTML='<div class="skeleton-block"></div>';
-  setStatus('⏳ טוען טבלה…');
-  try {
-    const data = await api(`/api/standings?league=${encodeURIComponent(id)}`);
-    renderStandings(data);
-    setStatus('✅ טבלה עודכנה');
-  } catch(e) {
-    c.innerHTML=`<div class="error-state"><span class="emoji">❌</span>שגיאה בטעינת הטבלה<br><small>${e.message}</small></div>`;
-  }
-}
-
-function renderStandings(data) {
-  const c = document.getElementById('standings-container');
-  // ESPN structure: data.children[0].standings.entries
-  const entries = data?.children?.[0]?.standings?.entries || data?.standings?.entries || [];
-
-  if (!entries.length) { c.innerHTML='<div class="empty-state"><span class="emoji">📊</span>אין נתוני טבלה זמינים.</div>'; return; }
-
-  const totalRows = entries.length;
-  const rows = entries.map((entry, i) => {
-    const team = entry.team||{};
-    const stats= {};
-    (entry.stats||[]).forEach(s=>stats[s.name]=s.value);
-    const pos   = stats.rank ?? (i+1);
-    const played= stats.gamesPlayed ?? 0;
-    const wins  = stats.wins  ?? 0;
-    const draws = stats.ties  ?? 0;
-    const losses= stats.losses?? 0;
-    const gf    = stats.pointsFor ?? 0;
-    const ga    = stats.pointsAgainst ?? 0;
-    const gd    = stats.pointDifferential ?? (gf-ga);
-    const pts   = stats.points ?? 0;
-    const gdStr = gd>0?`+${gd}`:String(gd);
-
-    // Form dots — ESPN doesn't provide form, show badge instead
-    const note   = entry.note;
-    const noteColor = note?.color ? `background:${note.color}22;color:${note.color}` : '';
-    const noteBadge = note?.description ? `<span style="font-size:10px;padding:2px 6px;border-radius:10px;${noteColor}">${note.description}</span>` : '';
-
-    let posCls='';
-    if(pos<=4) posCls='cl'; else if(pos<=6) posCls='el'; else if(pos>totalRows-3) posCls='rel';
-
-    // ESPN logo URLs are direct
-    const logoUrl = team.logos?.[0]?.href || '';
-
+  const rows = players.map(p => {
+    const s   = p.statistics || {};
+    const pts = s.points ?? '–';
+    const reb = s.reboundsTotal ?? '–';
+    const ast = s.assists ?? '–';
+    const stl = s.steals ?? '–';
+    const blk = s.blocks ?? '–';
+    const min = s.minutesCalculated ? s.minutesCalculated.replace('PT','').replace('M','') + '' : (s.minutes || '–');
+    const fgm = s.fieldGoalsMade ?? '–';
+    const fga = s.fieldGoalsAttempted ?? '–';
+    const tp  = s.threePointersMade ?? '–';
+    const tpa = s.threePointersAttempted ?? '–';
+    const name = (p.nameI || `${p.firstName?.[0]||''}. ${p.familyName||p.lastName||''}`).trim();
+    const ptsHi = typeof pts === 'number' && pts >= 20 ? ' pts-hi' : '';
     return `<tr>
-      <td class="st-pos ${posCls}">${pos}</td>
-      <td><div class="st-team">
-        ${logoUrl?`<img class="mini-logo" src="${logoUrl}" alt="${team.displayName}" loading="lazy">`:`<div class="mini-logo" style="display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700">${(team.displayName||'?')[0]}</div>`}
-        <div>
-          <div>${team.displayName||''}</div>
-          <div style="font-size:10px">${noteBadge}</div>
-        </div>
-      </div></td>
-      <td>${played}</td><td>${wins}</td><td>${draws}</td><td>${losses}</td>
-      <td>${gf}:${ga}</td>
-      <td class="st-gd ${gd>0?'pos':gd<0?'neg':''}">${gdStr}</td>
-      <td><strong>${pts}</strong></td>
+      <td>${name}</td>
+      <td>${min}</td>
+      <td class="${ptsHi}">${pts}</td>
+      <td>${reb}</td>
+      <td>${ast}</td>
+      <td>${stl}</td>
+      <td>${blk}</td>
+      <td>${fgm}/${fga}</td>
+      <td>${tp}/${tpa}</td>
     </tr>`;
   }).join('');
 
-  c.innerHTML=`
+  return `<table class="box-table">
+    <thead><tr>
+      <th>Player</th><th>MIN</th><th>PTS</th><th>REB</th>
+      <th>AST</th><th>STL</th><th>BLK</th><th>FG</th><th>3P</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+// ─── STANDINGS ────────────────────────────────────────────────────────────────
+async function loadStandings() {
+  const container = $('standings-container');
+  container.innerHTML = spinner();
+  try {
+    const data = await api('/api/nba/standings');
+    S.standingsData = data;
+    showConf(S.confView);
+  } catch (e) {
+    container.innerHTML = empty('🏆', `Could not load standings: ${e.message}`);
+  }
+}
+
+window.showConf = function(conf) {
+  S.confView = conf;
+  document.querySelectorAll('.conf-btn').forEach(b => b.classList.toggle('active', b.textContent.includes(conf)));
+  if (!S.standingsData) return;
+
+  const container = $('standings-container');
+  // ESPN v2 format: data.children = [{name:'Eastern Conference', standings:{entries:[...]}}]
+  const confName = conf === 'East' ? 'Eastern Conference' : 'Western Conference';
+  const confData = S.standingsData.children?.find(c => c.name === confName);
+  const entries  = confData?.standings?.entries || [];
+  if (!entries.length) { container.innerHTML = empty('🏆', 'No standings data.'); return; }
+
+  const getStat = (entry, name) => {
+    const s = entry.stats?.find(x => x.name === name || x.abbreviation === name);
+    return s ? (s.displayValue || s.value) : '–';
+  };
+
+  // Sort by wins desc (ESPN already sorts, but ensure it)
+  container.innerHTML = `
     <table class="standings-table">
       <thead><tr>
-        <th>#</th><th style="text-align:right">קבוצה</th>
-        <th>מ'</th><th>נ'</th><th>ת'</th><th>ה'</th>
-        <th>שערים</th><th>+/-</th><th>נק'</th>
+        <th>#</th><th>Team</th><th>W</th><th>L</th>
+        <th>PCT</th><th>GB</th><th>HOME</th><th>ROAD</th><th>L10</th><th>STRK</th>
       </tr></thead>
-      <tbody>${rows}</tbody>
+      <tbody>
+        ${entries.map((e, i) => {
+          const t    = e.team || {};
+          const tri  = t.abbreviation || '';
+          const name = t.shortDisplayName || t.name || '';
+          const w    = getStat(e, 'wins');
+          const l    = getStat(e, 'losses');
+          const pct  = getStat(e, 'winPercent');
+          const gb   = getStat(e, 'gamesBehind');
+          const home = getStat(e, 'Home');
+          const road = getStat(e, 'Road');
+          const l10  = getStat(e, 'Last Ten Games');
+          const strk = getStat(e, 'streak');
+          const playoffSep = i === 5 ? ' class="playoff-sep"' : '';
+          return `<tr${playoffSep}>
+            <td class="rank-cell">${i + 1}</td>
+            <td class="team-name-cell">${tri} ${name}</td>
+            <td>${w}</td><td>${l}</td>
+            <td class="pct-cell">${pct}</td>
+            <td>${gb}</td><td>${home}</td><td>${road}</td><td>${l10}</td><td>${strk}</td>
+          </tr>`;
+        }).join('')}
+      </tbody>
     </table>
-    <div style="display:flex;gap:18px;margin-top:12px;font-size:12px;color:var(--text-muted)">
-      <span><span style="color:var(--blue);font-weight:700">■</span> ליגת האלופות</span>
-      <span><span style="color:var(--yellow);font-weight:700">■</span> ליגה האירופית</span>
-      <span><span style="color:var(--red);font-weight:700">■</span> ירידה</span>
-    </div>`;
-}
+  `;
+};
 
-// ─── STATS ────────────────────────────────────────────────────────────────────
-async function loadStats() {
-  const id   = S.statsLeagueId || LEAGUES[0].id;
-  const type = S.statTypeId    || 'goals';
-  const c    = document.getElementById('stats-container');
-  c.innerHTML='<div class="skeleton-block"></div>';
-  setStatus('⏳ טוען סטטיסטיקות…');
+// ─── LEADERS ──────────────────────────────────────────────────────────────────
+window.setLeaderStat = function(btn, stat) {
+  document.querySelectorAll('.stat-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  loadLeaders(stat);
+};
+
+async function loadLeaders(stat) {
+  S.leaderStat = stat;
+  const container = $('leaders-container');
+  container.innerHTML = spinner();
   try {
-    const [standingsData, leadersData] = await Promise.allSettled([
-      api(`/api/standings?league=${encodeURIComponent(id)}`),
-      api(`/api/leaders?league=${encodeURIComponent(id)}`)
-    ]);
-    const standings = standingsData.status==='fulfilled' ? standingsData.value : null;
-    const leaders   = leadersData.status==='fulfilled'   ? leadersData.value   : null;
-    c.innerHTML=`<div class="stats-grid">${buildLeaders(leaders, type)}${buildTeamStats(standings)}</div>`;
-    setStatus('✅ סטטיסטיקות עודכנו');
-  } catch(e) {
-    c.innerHTML=`<div class="error-state"><span class="emoji">❌</span>שגיאה<br><small>${e.message}</small></div>`;
+    const data = await api(`/api/nba/leaders?stat=${stat}`);
+    renderLeaders(data, container);
+  } catch (e) {
+    container.innerHTML = empty('🔥', `Could not load leaders: ${e.message}`);
   }
 }
 
-const STAT_LABEL = { goals:'⚽ מלכי שערים', assists:'🎯 בישולים', yellowCards:'🟨 כרטיסים צהובים', redCards:'🟥 כרטיסים אדומים' };
-
-function buildLeaders(data, type) {
-  const title = STAT_LABEL[type]||'סטטיסטיקות שחקנים';
-
-  // ESPN leaders structure
-  let players = [];
-  if (data?.categories) {
-    const cat = data.categories.find(c=>c.name?.toLowerCase().includes(type.toLowerCase())) || data.categories[0];
-    players = cat?.leaders || [];
-  } else if (data?.fallback && data?.standings) {
-    // Fallback: extract top scoring teams instead
-    return buildTeamStats(data.standings, title);
+function renderLeaders(leaders, container) {
+  // ESPN format: array of {rank, name, team, teamAbbr, headshot, value}
+  if (!Array.isArray(leaders) || !leaders.length) {
+    container.innerHTML = empty('🔥', 'No leaders data.');
+    return;
   }
-
-  if (!players.length) {
-    return `<div class="stats-card">
-      <h3>${title}</h3>
-      <div class="empty-state" style="padding:20px;font-size:13px">
-        <span class="emoji" style="font-size:32px">📊</span>
-        נתוני שחקנים אינם זמינים לליגה זו ב-ESPN.<br>
-        <small style="color:var(--text-muted)">נסה ליגה אחרת.</small>
-      </div>
-    </div>`;
-  }
-
-  const rows = players.slice(0,15).map((p,i)=>{
-    const athlete = p.athlete||{};
-    const team    = p.team||{};
-    const val     = p.value??p.statistics?.[0]?.value??0;
-    const photo   = athlete.headshot?.href || `https://a.espncdn.com/i/headshots/soccer/players/full/${athlete.id}.png`;
-    return `<div class="scorer-row" style="cursor:pointer" onclick="openPlayerModal365(${athlete.id},'${esc(athlete.displayName||athlete.fullName||'')}')">
-      <span class="scorer-rank">${i+1}</span>
-      <img class="player-thumb" src="${photo}" alt="${athlete.displayName||''}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
-      <div class="player-thumb-ph" style="display:none">🧑</div>
-      <div style="flex:1;min-width:0">
-        <div class="scorer-name">${athlete.displayName||athlete.fullName||'–'}</div>
-        <div class="scorer-team">${team.displayName||team.abbreviation||''}</div>
-      </div>
-      <span class="scorer-value">${Math.round(val)}</span>
-    </div>`;
-  }).join('');
-
-  return `<div class="stats-card"><h3>${title}</h3>${rows}</div>`;
-}
-
-function buildTeamStats(data, titleOverride='') {
-  const title = titleOverride || '📈 דירוג קבוצות';
-  const entries = data?.children?.[0]?.standings?.entries || data?.standings?.entries || [];
-  if (!entries.length) return `<div class="stats-card"><h3>${title}</h3><div class="empty-state" style="padding:20px">אין נתונים</div></div>`;
-
-  const sorted = [...entries].sort((a,b)=>{
-    const gf = e => (e.stats||[]).find(s=>s.name==='pointsFor')?.value||0;
-    return gf(b)-gf(a);
-  }).slice(0,12);
-
-  const maxGF = Math.max(...sorted.map(e=>(e.stats||[]).find(s=>s.name==='pointsFor')?.value||0),1);
-
-  const items = sorted.map((entry,i)=>{
-    const team = entry.team||{};
-    const stats={};
-    (entry.stats||[]).forEach(s=>stats[s.name]=s.value);
-    const gf = stats.pointsFor ?? 0;
-    const ga = stats.pointsAgainst ?? 0;
-    const pl = stats.gamesPlayed ?? 1;
-    const avg= (gf/pl).toFixed(1);
-    const pct= Math.round((gf/maxGF)*100);
-    const logo= team.logos?.[0]?.href||'';
-    return `<div class="team-bar-row">
-      <div class="tbr-top">
-        <span style="color:var(--text-muted);font-size:11px;min-width:18px">${i+1}</span>
-        ${logo?`<img class="mini-logo" src="${logo}" alt="${team.displayName}" loading="lazy">`:`<div class="mini-logo" style="display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700">${(team.displayName||'?')[0]}</div>`}
-        <span style="flex:1;font-size:13px;font-weight:600">${team.displayName||''}</span>
-        <span style="color:var(--green);font-weight:700;font-size:14px">${gf}</span>
-        <span style="color:var(--text-muted);font-size:11px">(-${ga})</span>
-        <span style="color:var(--text-muted);font-size:11px;margin-right:6px">${avg}/מש'</span>
-      </div>
-      <div class="tbr-bar"><div class="tbr-fill" style="width:${pct}%"></div></div>
-    </div>`;
-  }).join('');
-
-  return `<div class="stats-card"><h3>${title}</h3>
-    <div style="font-size:11px;color:var(--text-muted);margin-bottom:10px">ירוק = שערים שנכנסו · אפור = ספוגו</div>
-    ${items}</div>`;
-}
-
-// ─── PLAYER MODAL ─────────────────────────────────────────────────────────────
-async function openPlayerModal365(playerId, playerName) {
-  const modal=document.getElementById('modal'), body=document.getElementById('modal-body');
-  modal.classList.remove('hidden');
-  body.innerHTML='<div class="skeleton-block" style="height:250px"></div>';
-  try {
-    const data = await api(`/api/player?playerId=${playerId}`);
-    body.innerHTML = buildPlayerModal365(data, {playerId, playerName});
-  } catch(e) {
-    body.innerHTML=`<div class="error-state"><span class="emoji">❌</span>שגיאה בטעינת פרטי שחקן<br><small>${e.message}</small></div>`;
-  }
-}
-
-function buildPlayerModal365(data, meta) {
-  const p = data?.athlete || data?.player || {};
-  const name     = p?.name || meta.playerName;
-  const position = p?.position?.name || '';
-  const team     = p?.competitor?.name || '';
-  const country  = p?.country?.name || '';
-  const photo    = playerImg(p?.id||meta.playerId, p?.imageVersion||1);
-  const sStats   = p?.statistics || [];
-
-  return `<div class="player-modal-header">
-    <img class="player-modal-photo" src="${photo}" alt="${name}" loading="lazy" onerror="this.src='';this.style.background='var(--bg4)'">
-    <div class="player-modal-info">
-      <div class="player-modal-name">${name}</div>
-      <div class="player-modal-meta">
-        ${position?`<span class="player-meta-tag">🏃 ${position}</span>`:''}
-        ${team    ?`<span class="player-meta-tag">🏟 ${team}</span>`:''}
-        ${country ?`<span class="player-meta-tag">🌍 ${country}</span>`:''}
-      </div>
-    </div>
-  </div>
-  ${sStats.length
-    ? `<div class="stat-chips">${sStats.slice(0,6).map(s=>`<div class="stat-chip"><div class="sc-val">${s.value??0}</div><div class="sc-lbl">${s.name||''}</div></div>`).join('')}</div>`
-    : `<p style="color:var(--text-muted);font-size:13px;text-align:center;padding:20px">אין סטטיסטיקות עונה זמינות</p>`}
-  <p style="font-size:11px;color:var(--text-muted);margin-top:14px">מקור: 365scores.com</p>`;
-}
-
-// ─── NEWS ─────────────────────────────────────────────────────────────────────
-async function loadNews() {
-  const c = document.getElementById('news-container');
-  c.innerHTML='<div class="skeleton-block"></div>';
-  setStatus('⏳ טוען חדשות…');
-  try {
-    const data = await api('/api/news');
-    const arts  = data?.articles||[];
-    if (!arts.length) { c.innerHTML='<div class="empty-state"><span class="emoji">📰</span>לא נמצאו חדשות.</div>'; return; }
-    c.innerHTML=`<div class="news-grid">
-      ${arts.map(a=>`<a class="news-card" href="${a.link}" target="_blank" rel="noopener noreferrer">
-        ${a.image
-          ?`<img class="news-img" src="${a.image}" alt="${a.title}" loading="lazy" onerror="this.nextElementSibling.style.display='flex';this.remove()"><div class="news-img-ph" style="display:none">⚽</div>`
-          :`<div class="news-img-ph">⚽</div>`}
-        <div class="news-body">
-          ${a.category?`<div class="news-cat">${a.category}</div>`:''}
-          <div class="news-title">${a.title}</div>
-          <div class="news-foot">sport5.co.il</div>
+  const fallback = `data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 40 40%22><circle cx=%2220%22 cy=%2214%22 r=%228%22 fill=%22%23444%22/><ellipse cx=%2220%22 cy=%2230%22 rx=%2212%22 ry=%226%22 fill=%22%23444%22/></svg>`;
+  container.innerHTML = '<div class="leaders-list">' +
+    leaders.map(p => {
+      const img = p.headshot || fallback;
+      return `<div class="leader-row">
+        <span class="leader-rank${p.rank <= 3 ? ' top' : ''}">${p.rank}</span>
+        <img class="leader-img" src="${img}" alt="${p.name}" onerror="this.src='${fallback}'">
+        <div>
+          <div class="leader-name">${p.name}</div>
+          <div class="leader-team">${p.teamAbbr || p.team || ''}</div>
         </div>
-      </a>`).join('')}
-    </div>
-    <p style="font-size:12px;color:var(--text-muted);margin-top:14px;text-align:center">
-      מקור: <a href="https://www.sport5.co.il" target="_blank" rel="noopener" style="color:var(--accent)">sport5.co.il</a> · מתעדכן כל 5 דקות
-    </p>`;
-    setStatus('✅ חדשות עודכנו');
-  } catch(e) {
-    c.innerHTML=`<div class="error-state"><span class="emoji">❌</span>שגיאה בטעינת חדשות<br><small>${e.message}</small></div>`;
-  }
+        <span class="leader-val">${p.value}</span>
+      </div>`;
+    }).join('') +
+  '</div>';
 }
 
-// ─── SEARCH ───────────────────────────────────────────────────────────────────
-let searchTimer=null;
-
-function initSearch() {
-  const inp=document.getElementById('search-input');
-  const clr=document.getElementById('search-clear');
-  const res=document.getElementById('search-results');
-
-  inp.addEventListener('input',()=>{
-    const q=inp.value.trim();
-    clr.classList.toggle('hidden',!q);
-    if(!q){ res.classList.add('hidden'); return; }
-    clearTimeout(searchTimer);
-    searchTimer=setTimeout(()=>doSearch(q), 320);
-  });
-  clr.addEventListener('click',()=>{ inp.value=''; clr.classList.add('hidden'); res.classList.add('hidden'); inp.focus(); });
-  document.addEventListener('click', e=>{ if(!document.getElementById('search-wrap').contains(e.target)) res.classList.add('hidden'); });
-  inp.addEventListener('focus', ()=>{ if(inp.value.trim()) res.classList.remove('hidden'); });
-}
-
-async function doSearch(q) {
-  const res=document.getElementById('search-results');
-  res.classList.remove('hidden');
-  res.innerHTML='<div class="search-loading">מחפש…</div>';
+// ─── TEAMS TAB ────────────────────────────────────────────────────────────────
+async function loadTeams() {
+  const container = $('teams-container');
+  if (container.dataset.loaded) return;
+  container.innerHTML = spinner();
   try {
-    const data=await api(`/api/search?q=${encodeURIComponent(q)}`);
-    renderSearchResults(data.results||[]);
-  } catch(e) { res.innerHTML=`<div class="search-no-result">שגיאה: ${e.message}</div>`; }
+    const data  = await api('/api/espn/teams');
+    const teams = data.sports?.[0]?.leagues?.[0]?.teams || [];
+    container.innerHTML = '';
+    teams.forEach(({ team: t }) => {
+      const logo   = t.logos?.[0]?.href || '';
+      const color  = t.color ? '#' + t.color : 'var(--accent)';
+      const record = t.record?.items?.[0]?.summary || '';
+      const card   = document.createElement('div');
+      card.className = 'team-card';
+      card.style.borderTopColor = color;
+      card.innerHTML = `
+        ${logo ? `<img src="${logo}" alt="${t.displayName}" onerror="this.style.display='none'">` : ''}
+        <div class="team-card-name">${t.displayName}</div>
+        ${record ? `<div class="team-card-record">${record}</div>` : ''}
+      `;
+      card.addEventListener('click', () => openTeamModal(t.id, t.displayName, t.abbreviation || ''));
+      container.appendChild(card);
+    });
+    container.dataset.loaded = '1';
+  } catch (e) {
+    container.innerHTML = empty('🏟️', `Could not load teams: ${e.message}`);
+  }
 }
 
-function renderSearchResults(results) {
-  const res=document.getElementById('search-results');
-  if(!results.length){ res.innerHTML='<div class="search-no-result">לא נמצאו תוצאות.</div>'; return; }
+async function openTeamModal(teamId, teamName, tricode = '') {
+  showModal(spinner());
+  try {
+    const [espnData, scheduleData] = await Promise.allSettled([
+      api(`/api/espn/team/${teamId}`),
+      api(`/api/espn/team/${teamId}/schedule`),
+    ]);
 
-  const teams  = results.filter(r=>r.type==='team');
-  const players= results.filter(r=>r.type==='player');
-  const comps  = results.filter(r=>r.type==='competition');
-  let html='';
+    const data    = espnData.status === 'fulfilled' ? espnData.value : {};
+    const team    = data.team   || {};
+    const roster  = data.roster || {};
+    const logo    = team.logos?.[0]?.href || '';
+    const venue   = team.franchise?.venue?.fullName || '';
+    const record  = team.record?.items?.[0]?.summary || '';
+    const players = roster.athletes || [];
+    const fallbackSvg = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 52 52'><circle cx='26' cy='18' r='10' fill='%23444'/><ellipse cx='26' cy='40' rx='15' ry='9' fill='%23444'/></svg>`;
 
-  if(teams.length) {
-    html+=`<div class="search-section-title">⚽ קבוצות</div>`;
-    html+=teams.map(t=>`<div class="search-item" onclick="closeSearch()">
-      ${imgHtml(teamImg(t.id,t.imageVersion), t.name,'si-photo','si-placeholder','⚽')}
-      <div class="si-info"><div class="si-name">${t.name}</div><div class="si-sub">${t.country||''} ${sportIcon(t.sportId)}</div></div>
-      <span class="si-badge badge-team">קבוצה</span>
-    </div>`).join('');
+    const schedEvents = scheduleData.status === 'fulfilled' ? (scheduleData.value.events || []) : [];
+    const gamelogHtml = buildTeamGamelog(schedEvents, tricode);
+
+    showModal(`
+      <div class="team-modal-header">
+        ${logo ? `<img class="team-modal-logo" src="${logo}" alt="${teamName}">` : ''}
+        <div class="team-modal-info">
+          <h2>${team.displayName || teamName}</h2>
+          <p>${[team.location, venue].filter(Boolean).join(' · ')}</p>
+          ${record ? `<div class="team-modal-record">${record}</div>` : ''}
+        </div>
+      </div>
+      ${gamelogHtml}
+      <div class="roster-section">
+        <h4>Roster (${players.length})</h4>
+        <div class="roster-grid">
+          ${players.map(p => {
+            const headshot = p.headshot?.href || fallbackSvg;
+            const pos  = p.position?.abbreviation || '';
+            const ht   = p.displayHeight || '';
+            const wt   = p.displayWeight ? p.displayWeight + ' lbs' : '';
+            const exp  = p.experience?.years != null ? (p.experience.years === 0 ? 'Rookie' : `Yr ${p.experience.years}`) : '';
+            return `<div class="roster-card">
+              <img src="${headshot}" alt="${p.displayName}" onerror="this.src='${fallbackSvg}'">
+              <div class="roster-name">${p.displayName}</div>
+              <div class="roster-pos">${pos}</div>
+              <div class="roster-meta">${[ht, wt].filter(Boolean).join(' · ')}</div>
+              ${p.jersey ? `<span class="roster-jersey">#${p.jersey}</span>` : ''}
+              ${exp ? `<div class="roster-meta" style="margin-top:3px">${exp}</div>` : ''}
+            </div>`;
+          }).join('')}
+        </div>
+      </div>
+    `);
+  } catch (e) {
+    showModal(empty('🏟️', `Could not load team: ${e.message}`));
   }
-  if(players.length) {
-    html+=`<div class="search-section-title">🏃 שחקנים</div>`;
-    html+=players.map(p=>`<div class="search-item" onclick="closeSearch();openPlayerModal365(${p.id},'${esc(p.name)}')">
-      ${imgHtml(playerImg(p.id,p.imageVersion), p.name,'si-photo','si-placeholder','🧑')}
-      <div class="si-info"><div class="si-name">${p.name}</div><div class="si-sub">${p.team||''} · ${p.position||''}</div></div>
-      <span class="si-badge badge-player">שחקן</span>
-    </div>`).join('');
-  }
-  if(comps.length) {
-    html+=`<div class="search-section-title">🏆 ליגות</div>`;
-    html+=comps.map(c=>`<div class="search-item" onclick="closeSearch()">
-      ${imgHtml(compImg(c.id,c.imageVersion), c.name,'si-photo','si-placeholder','🏆')}
-      <div class="si-info"><div class="si-name">${c.name}</div><div class="si-sub">${c.country||''} ${sportIcon(c.sportId)}</div></div>
-      <span class="si-badge badge-competition">ליגה</span>
-    </div>`).join('');
-  }
-  res.innerHTML=html;
 }
 
-function closeSearch() {
-  document.getElementById('search-results').classList.add('hidden');
-  document.getElementById('search-input').value='';
-  document.getElementById('search-clear').classList.add('hidden');
+function buildTeamGamelog(events, tricode) {
+  // Filter to completed games only, take last 10
+  const finished = (events || [])
+    .filter(ev => ev.competitions?.[0]?.status?.type?.completed)
+    .slice(-10).reverse();
+  if (!finished.length) return '';
+
+  const rows = finished.map(ev => {
+    const comp = ev.competitions?.[0] || {};
+    const teamComp = comp.competitors?.find(c => c.team?.abbreviation === tricode);
+    const oppComp  = comp.competitors?.find(c => c.team?.abbreviation !== tricode);
+    if (!teamComp || !oppComp) return '';
+    const dateRaw = ev.date ? ev.date.slice(0, 10) : '';
+    const oppTri  = oppComp.team?.abbreviation || '';
+    const isHome  = teamComp.homeAway === 'home';
+    const matchup = `${isHome ? 'vs' : '@'} ${oppTri}`;
+    const pts     = parseInt(teamComp.score?.value ?? teamComp.score, 10);
+    const opp     = parseInt(oppComp.score?.value ?? oppComp.score, 10);
+    const wl      = !isNaN(pts) && !isNaN(opp) ? (pts > opp ? 'W' : 'L') : '–';
+    const diff    = !isNaN(pts) && !isNaN(opp) ? pts - opp : null;
+    const pmClass = diff !== null ? (diff > 0 ? 'pm-pos' : 'pm-neg') : '';
+    const pmTxt   = diff !== null ? (diff > 0 ? `+${diff}` : `${diff}`) : '–';
+    return `<tr>
+      <td>${dateRaw}</td>
+      <td>${matchup}</td>
+      <td class="${wl==='W'?'wl-win':'wl-loss'}">${wl}</td>
+      <td>${isNaN(pts)?'–':pts}</td>
+      <td>${isNaN(opp)?'–':opp}</td>
+      <td class="${pmClass}">${pmTxt}</td>
+    </tr>`;
+  }).filter(Boolean).join('');
+
+  if (!rows) return '';
+  return `
+    <div class="modal-section-title">Last ${finished.length} Games</div>
+    <div class="table-scroll">
+      <table class="career-table">
+        <thead><tr>
+          <th>Date</th><th>Matchup</th><th>W/L</th>
+          <th>PTS</th><th>OPP</th><th>+/-</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
 }
+
+// ─── NEWS TAB ─────────────────────────────────────────────────────────────────
+async function loadNews() {
+  const container = $('news-container');
+  if (container.dataset.loaded) return;
+  container.innerHTML = spinner();
+  try {
+    const data     = await api('/api/espn/news');
+    const articles = data.articles || [];
+    if (!articles.length) {
+      container.innerHTML = empty('📰', 'No news available.');
+      return;
+    }
+    container.innerHTML = '';
+    articles.forEach(a => {
+      const img     = a.images?.[0]?.url || '';
+      const link    = a.links?.web?.href || '#';
+      const date    = a.published ? new Date(a.published).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+      const card    = document.createElement('a');
+      card.className = 'news-card';
+      card.href      = link;
+      card.target    = '_blank';
+      card.rel       = 'noopener noreferrer';
+      card.innerHTML = `
+        ${img ? `<img class="news-card-img" src="${img}" alt="${a.headline}" onerror="this.style.display='none'">` : ''}
+        <div class="news-card-body">
+          <div class="news-card-title">${a.headline || ''}</div>
+          <div class="news-card-desc">${a.description || ''}</div>
+          <div class="news-card-footer">
+            <span class="news-card-date">${date}</span>
+            <span class="news-card-link">Read on ESPN →</span>
+          </div>
+        </div>
+      `;
+      container.appendChild(card);
+    });
+    container.dataset.loaded = '1';
+  } catch (e) {
+    container.innerHTML = empty('📰', `Could not load news: ${e.message}`);
+  }
+}
+
+// ─── PLAYERS TAB ──────────────────────────────────────────────────────────────
+let playerSearchTimer = null;
+let playerIndexCache  = null;  // all active players, cached after first load
+
+function initPlayers() {
+  const input = $('player-search-input');
+  if (input.dataset.init) return;
+  input.dataset.init = '1';
+  // Pre-load index in background so first search is instant
+  loadPlayerIndex();
+  input.addEventListener('input', () => {
+    clearTimeout(playerSearchTimer);
+    playerSearchTimer = setTimeout(() => searchPlayers(input.value.trim()), 300);
+  });
+}
+
+async function loadPlayerIndex() {
+  if (playerIndexCache) return playerIndexCache;
+  try {
+    const data = await api('/api/nba/playerindex');
+    // ESPN roster format: { players: [{id, firstName, lastName, teamAbbr, ...}] }
+    playerIndexCache = (data.players || []);
+    return playerIndexCache;
+  } catch (_) { return null; }
+}
+
+async function searchPlayers(query) {
+  const container  = $('players-container');
+  const spinnerEl  = $('player-search-spinner');
+  if (query.length < 2) { container.innerHTML = ''; return; }
+  spinnerEl.classList.remove('hidden');
+  try {
+    const index = await loadPlayerIndex();
+    if (!index) throw new Error('Player index unavailable');
+    const q   = query.toLowerCase();
+    const hits = index.filter(p =>
+      `${p.firstName} ${p.lastName}`.toLowerCase().includes(q)
+    ).slice(0, 30);
+    renderPlayerCards(hits, container);
+  } catch (e) {
+    container.innerHTML = empty('🔍', `Search failed: ${e.message}`);
+  } finally {
+    spinnerEl.classList.add('hidden');
+  }
+}
+
+function renderPlayerCards(players, container) {
+  if (!players.length) {
+    container.innerHTML = empty('🔍', 'No players found. Try a different name.');
+    return;
+  }
+  container.innerHTML = players.map(p => {
+    const name   = `${p.firstName} ${p.lastName}`;
+    const team   = p.teamName ? `${p.teamCity} ${p.teamName}` : 'Free Agent';
+    const imgUrl = p.headshot || playerImg(p.id);
+    const statsHtml = '';
+    return `<div class="player-card" onclick="openPlayerModal(${p.id})">
+      <img class="player-card-avatar" src="${imgUrl}" alt="${name}"
+           onerror="this.src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22><circle cx=%2232%22 cy=%2222%22 r=%2212%22 fill=%22%23444%22/><ellipse cx=%2232%22 cy=%2250%22 rx=%2218%22 ry=%2210%22 fill=%22%23444%22/></svg>'">
+      <div class="player-card-name">${name}</div>
+      <div class="player-card-team">${team}</div>
+      <div class="player-card-meta">${p.pos}${p.country ? ' · ' + p.country : ''}</div>
+      ${statsHtml}
+    </div>`;
+  }).join('');
+}
+
+window.openPlayerModal = async function(espnId) {
+  showModal(spinner());
+  try {
+    const profileData = await api(`/api/nba/playerprofile/${espnId}`);
+    // ESPN core athlete format
+    const p        = profileData;
+    const name     = p.displayName || `Player ${espnId}`;
+    const teamAbbr = p.team?.abbreviation || '';
+    const teamName = p.team?.displayName  || 'Free Agent';
+    const pos      = p.position?.displayName || p.position?.abbreviation || '';
+    const jersey   = p.jersey ? '#' + p.jersey : '';
+    const ht       = p.displayHeight || '';
+    const wt       = p.displayWeight || '';
+    const college  = p.college?.name || '';
+    const country  = p.birthPlace?.country || '';
+    const born     = p.dateOfBirth ? p.dateOfBirth.slice(0, 10) : '';
+    const exp      = p.experience?.years != null
+      ? (p.experience.years === 0 ? 'Rookie' : `${p.experience.years} yrs`) : '';
+    const draftY   = p.draft?.year;
+    const draftR   = p.draft?.round;
+    const draftPk  = p.draft?.selection;
+    const draft    = draftY ? `${draftY} · Rd ${draftR || '–'}, Pick ${draftPk || '–'}` : 'Undrafted';
+    const headshot = p.headshot?.href || '';
+    const logoHtml = teamAbbr ? `<img class="player-modal-logo" src="${logoUrl(teamAbbr)}" alt="${teamAbbr}" onerror="this.style.display='none'">` : '';
+    const fallback = `data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 80 80%22><circle cx=%2240%22 cy=%2228%22 r=%2216%22 fill=%22%23555%22/><ellipse cx=%2240%22 cy=%2262%22 rx=%2222%22 ry=%2213%22 fill=%22%23555%22/></svg>`;
+
+    showModal(`
+      <div class="player-modal-header">
+        <img class="player-modal-avatar" src="${headshot || fallback}" alt="${name}"
+             onerror="this.src='${fallback}'">
+        <div class="player-modal-info">
+          <h2>${name} ${jersey ? `<span class="player-modal-jersey">${jersey}</span>` : ''}</h2>
+          <div class="player-modal-team">${logoHtml} ${teamName}</div>
+          <div class="player-modal-pos">${pos}</div>
+        </div>
+      </div>
+      <div class="player-modal-stats">
+        ${[['Height', ht], ['Weight', wt], ['Born', born], ['Experience', exp],
+           ['Country', country], ['College', college], ['Draft', draft]]
+          .filter(([,v]) => v).map(([label, val]) => `
+            <div class="player-stat-row">
+              <span class="player-stat-label">${label}</span>
+              <span class="player-stat-val">${val}</span>
+            </div>`).join('')}
+      </div>
+    `);
+  } catch (e) {
+    showModal(empty('🔍', `Could not load player: ${e.message}`));
+  }
+};
+
+
+// ─── MODAL CLOSE ─────────────────────────────────────────────────────────────
+$('modal-close').addEventListener('click', closeModal);
+$('modal-backdrop').addEventListener('click', closeModal);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+// ─── SSE LIVE UPDATES ─────────────────────────────────────────────────────────
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  S.sseSource = es;
+  es.onmessage = e => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.type === 'scoreboard' && S.activeTab === 'scoreboard') {
+        const today = new Date().toISOString().slice(0, 10);
+        if (S.date === today) {
+          const games = extractGames(msg.data);
+          renderScoreboard(games, $('scoreboard-container'));
+          $('update-label').textContent = 'Live · ' + new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+        }
+      }
+    } catch (_) {}
+  };
+  es.onerror = () => { es.close(); S.sseSource = null; setTimeout(connectSSE, 15000); };
+}
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+$('date-label').textContent = fmtDate(S.date);
+loadScoreboard();
+connectSSE();

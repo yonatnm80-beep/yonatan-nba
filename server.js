@@ -1,220 +1,345 @@
-const express = require('express');
-const axios   = require('axios');
-const cheerio = require('cheerio');
+const express   = require('express');
+const axios     = require('axios');
 const NodeCache = require('node-cache');
-const path    = require('path');
+const path      = require('path');
+
+const espnHttp = axios.create({
+  timeout: 10000,
+  headers: {
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Origin': 'https://www.espn.com',
+    'Referer': 'https://www.espn.com/',
+  },
+});
 
 const app   = express();
-const cache = new NodeCache({ stdTTL: 180 });
+const cache = new NodeCache({ stdTTL: 60 });
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ─── HTTP clients ─────────────────────────────────────────────────────────────
-const http = axios.create({
-  timeout: 12000,
-  headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36' }
+// ─── HTTP CLIENTS ─────────────────────────────────────────────────────────────
+const cdnHttp = axios.create({
+  timeout: 10000,
+  headers: {
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+  },
 });
 
-// Headers required by 365scores
-const h365 = {
-  'Referer':         'https://www.365scores.com/he/',
-  'Origin':          'https://www.365scores.com',
-  'Accept':          'application/json, text/plain, */*',
-  'Accept-Language': 'he-IL,he;q=0.9,en-US;q=0.8'
+
+async function cached(key, ttl, fn) {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const val = await fn();
+  cache.set(key, val, ttl);
+  return val;
+}
+
+// ─── SCOREBOARD (any date) ─────────────────────────────────────────────────────
+app.get('/api/nba/scoreboard', async (req, res) => {
+  const today   = new Date().toISOString().slice(0, 10);
+  const date    = req.query.date || today;
+  const isToday = date === today;
+  const ttl     = isToday ? 30 : 3600;
+
+  try {
+    const data = await cached(`scoreboard_${date}`, ttl, async () => {
+      if (isToday) {
+        const r = await cdnHttp.get('https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json');
+        return r.data;
+      }
+      // Historical: use ESPN scoreboard (stats.nba.com is blocked)
+      const dateStr = date.replace(/-/g, '');
+      const r = await espnHttp.get('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard', {
+        params: { dates: dateStr },
+      });
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── BOX SCORE ────────────────────────────────────────────────────────────────
+app.get('/api/nba/boxscore/:gameId', async (req, res) => {
+  const { gameId } = req.params;
+  try {
+    const data = await cached(`boxscore_${gameId}`, 30, async () => {
+      const r = await cdnHttp.get(`https://cdn.nba.com/static/json/liveData/boxscore/boxscore_${gameId}.json`);
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── STANDINGS (ESPN v2 – no stats.nba.com needed) ────────────────────────────
+app.get('/api/nba/standings', async (req, res) => {
+  try {
+    const data = await cached('espn_standings_v2', 1800, async () => {
+      const r = await espnHttp.get('https://site.api.espn.com/apis/v2/sports/basketball/nba/standings');
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── STAT LEADERS (ESPN core API) ─────────────────────────────────────────────
+// Map our stat keys → ESPN category names
+const ESPN_STAT_MAP = {
+  PTS:    'pointsPerGame',
+  REB:    'reboundsPerGame',
+  AST:    'assistsPerGame',
+  STL:    'stealsPerGame',
+  BLK:    'blocksPerGame',
+  FG3M:   '3PointsMadePerGame',
+  FG_PCT: 'fieldGoalPercentage',
+  FT_PCT: 'FreeThrowPct',
 };
+const espnCoreHttp = axios.create({ timeout: 10000, headers: { 'Accept': 'application/json' } });
 
-function pad(n)  { return String(n).padStart(2,'0'); }
-function today() { const d=new Date(); return `${pad(d.getDate())}/${pad(d.getMonth()+1)}/${d.getFullYear()}`; }
+app.get('/api/nba/leaders', async (req, res) => {
+  const stat     = req.query.stat || 'PTS';
+  const espnCat  = ESPN_STAT_MAP[stat] || 'pointsPerGame';
+  const espnYear = 2026;  // 2025-26 season
+  try {
+    const data = await cached(`espn_leaders_${stat}`, 3600, async () => {
+      // 1. Fetch category leaders
+      const leadersR = await espnCoreHttp.get(
+        `https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/seasons/${espnYear}/types/2/leaders`
+      );
+      const cat = leadersR.data.categories?.find(c => c.name === espnCat);
+      if (!cat) throw new Error('Category not found');
 
-async function fetch365(ep, params, key, ttl=180) {
-  const hit = cache.get(key);
-  if (hit) return hit;
-  const r = await http.get(`https://webws.365scores.com/web/${ep}`, { params:{ appTypeId:5, langId:31, ...params }, headers:h365 });
-  cache.set(key, r.data, ttl);
-  return r.data;
-}
+      // 2. Batch-fetch athlete details for top 25
+      const leaders = cat.leaders.slice(0, 25);
+      const athleteDetails = await Promise.all(
+        leaders.map(async (l, rank) => {
+          try {
+            const ref = l.athlete?.['$ref'] || '';
+            const aId = ref.match(/athletes\/(\d+)/)?.[1];
+            if (!aId) return null;
+            const aR  = await espnCoreHttp.get(ref);
+            const a   = aR.data;
+            return {
+              rank      : rank + 1,
+              playerId  : aId,
+              name      : a.displayName || '',
+              team      : a.team?.displayName || '',
+              teamAbbr  : a.team?.abbreviation || '',
+              headshot  : a.headshot?.href || '',
+              value     : l.displayValue,
+            };
+          } catch (_) { return null; }
+        })
+      );
+      return athleteDetails.filter(Boolean);
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
-async function fetchESPN(path, key, ttl=600) {
-  const hit = cache.get(key);
-  if (hit) return hit;
-  const r = await http.get(`https://site.api.espn.com${path}`);
-  cache.set(key, r.data, ttl);
-  return r.data;
-}
+// ─── BALL DON'T LIE ───────────────────────────────────────────────────────────
+const bdlHttp = axios.create({
+  timeout: 10000,
+  headers: { 'Authorization': '410c7326-5a5d-4389-8f82-864551c260cb', 'Accept': 'application/json' },
+});
 
-// ─── SSE real-time push ───────────────────────────────────────────────────────
+// Player search
+app.get('/api/bdl/players', async (req, res) => {
+  const search = (req.query.search || '').trim();
+  if (search.length < 2) return res.json({ data: [] });
+  try {
+    const data = await cached(`bdl_pl_${search}`, 300, async () => {
+      const r = await bdlHttp.get('https://api.balldontlie.io/v1/players', {
+        params: { search, per_page: 25 },
+      });
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Player by ID
+app.get('/api/bdl/player/:id', async (req, res) => {
+  try {
+    const data = await cached(`bdl_player_${req.params.id}`, 3600, async () => {
+      const r = await bdlHttp.get(`https://api.balldontlie.io/v1/players/${req.params.id}`);
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Games by date – provides quarter-by-quarter scores
+app.get('/api/bdl/games', async (req, res) => {
+  const date    = req.query.date || new Date().toISOString().slice(0, 10);
+  const isToday = date === new Date().toISOString().slice(0, 10);
+  try {
+    const data = await cached(`bdl_games_${date}`, isToday ? 60 : 3600, async () => {
+      const r = await bdlHttp.get('https://api.balldontlie.io/v1/games', {
+        params: { 'dates[]': date, per_page: 25 },
+      });
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN SCOREBOARD (broadcast/venue enrichment) ─────────────────────────────
+app.get('/api/espn/scoreboard', async (req, res) => {
+  const date    = req.query.date || new Date().toISOString().slice(0, 10);
+  const dateStr = date.replace(/-/g, '');
+  const isToday = date === new Date().toISOString().slice(0, 10);
+  try {
+    const data = await cached(`espn_sb_${date}`, isToday ? 60 : 3600, async () => {
+      const r = await espnHttp.get('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard', {
+        params: { dates: dateStr },
+      });
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN GAME SUMMARY (injuries, odds, broadcasts) ───────────────────────────
+app.get('/api/espn/game/:gameId', async (req, res) => {
+  try {
+    const data = await cached(`espn_game_${req.params.gameId}`, 120, async () => {
+      const r = await espnHttp.get('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary', {
+        params: { event: req.params.gameId },
+      });
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN TEAMS (all 30) ───────────────────────────────────────────────────────
+app.get('/api/espn/teams', async (req, res) => {
+  try {
+    const data = await cached('espn_teams', 86400, async () => {
+      const r = await espnHttp.get('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams');
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN TEAM DETAIL + ROSTER ────────────────────────────────────────────────
+app.get('/api/espn/team/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const data = await cached(`espn_team_${id}`, 3600, async () => {
+      const [teamR, rosterR] = await Promise.all([
+        espnHttp.get(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/${id}`),
+        espnHttp.get(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/${id}/roster`),
+      ]);
+      return { team: teamR.data.team, roster: rosterR.data };
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── NBA PLAYER INDEX via ESPN rosters (stats.nba.com is blocked) ─────────────
+// Returns all rostered players from ESPN team rosters, normalized to same shape
+app.get('/api/nba/playerindex', async (req, res) => {
+  try {
+    const data = await cached('espn_playerindex', 86400, async () => {
+      // 1. Get all 30 ESPN team IDs
+      const teamsR = await espnHttp.get('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams');
+      const teams  = teamsR.data.sports?.[0]?.leagues?.[0]?.teams || [];
+      // 2. Fetch all rosters in parallel
+      const rosters = await Promise.all(
+        teams.map(async ({ team: t }) => {
+          try {
+            const r = await espnHttp.get(
+              `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/${t.id}/roster`
+            );
+            return (r.data.athletes || []).map(p => ({
+              id       : p.id,
+              firstName: (p.firstName || ''),
+              lastName : (p.lastName  || ''),
+              teamAbbr : t.abbreviation || '',
+              teamName : t.name        || '',
+              teamCity : t.location    || '',
+              pos      : p.position?.abbreviation || '',
+              jersey   : p.jersey      || '',
+              country  : p.birthPlace?.country || '',
+              college  : p.college?.name || '',
+              headshot : p.headshot?.href || '',
+              pts      : null,
+              reb      : null,
+              ast      : null,
+            }));
+          } catch (_) { return []; }
+        })
+      );
+      return rosters.flat();
+    });
+    res.json({ players: data });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN PLAYER PROFILE (bio via ESPN athlete API) ───────────────────────────
+app.get('/api/nba/playerprofile/:espnId', async (req, res) => {
+  const { espnId } = req.params;
+  try {
+    const data = await cached(`espnprofile_${espnId}`, 3600, async () => {
+      const r = await espnCoreHttp.get(
+        `https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/seasons/2026/athletes/${espnId}`
+      );
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN TEAM SCHEDULE (recent games) ────────────────────────────────────────
+app.get('/api/espn/team/:id/schedule', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const data = await cached(`espn_schedule_${id}`, 1800, async () => {
+      const r = await espnHttp.get(
+        `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/${id}/schedule`
+      );
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── ESPN NEWS ────────────────────────────────────────────────────────────────
+app.get('/api/espn/news', async (req, res) => {
+  try {
+    const data = await cached('espn_news', 300, async () => {
+      const r = await espnHttp.get('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news');
+      return r.data;
+    });
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ─── SSE LIVE ─────────────────────────────────────────────────────────────────
 const sseClients = new Set();
 
 app.get('/api/events', (req, res) => {
-  res.writeHead(200, { 'Content-Type':'text/event-stream', 'Cache-Control':'no-cache', 'Connection':'keep-alive', 'X-Accel-Buffering':'no' });
-  res.write(`data: ${JSON.stringify({type:'connected'})}\n\n`);
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
   sseClients.add(res);
   req.on('close', () => sseClients.delete(res));
 });
 
-function broadcast(payload) {
-  const msg = `data: ${JSON.stringify(payload)}\n\n`;
-  sseClients.forEach(r => { try { r.write(msg); } catch(_) {} });
-}
-
-// Auto-push live updates every 30s
 setInterval(async () => {
   if (!sseClients.size) return;
   try {
-    const d = today();
-    cache.del(`games_${d}_live`);
-    const data = await fetch365('games/', {
-      startDate:d, endDate:d, timezoneName:'Asia/Jerusalem', userCountryId:6
-    }, `games_${d}_live`, 28);
-    broadcast({ type:'allGames', games: data.games||[], ts: Date.now() });
-  } catch(_) {}
+    cache.del('scoreboard_' + new Date().toISOString().slice(0, 10));
+    const r = await cdnHttp.get('https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json');
+    const msg = `data: ${JSON.stringify({ type: 'scoreboard', data: r.data, ts: Date.now() })}\n\n`;
+    sseClients.forEach(c => { try { c.write(msg); } catch (_) {} });
+  } catch (_) {}
 }, 30_000);
-
-// ─── 365SCORES: GAMES (the one thing that definitely works) ──────────────────
-app.get('/api/games', async (req, res) => {
-  try {
-    const date = req.query.date || today();
-    const data = await fetch365('games/', {
-      startDate:date, endDate:date, timezoneName:'Asia/Jerusalem', userCountryId:6
-    }, `games_${date}`, 55);
-    res.json(data);
-  } catch(e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── 365SCORES: GAME DETAIL (events, stages, members) ────────────────────────
-app.get('/api/game', async (req, res) => {
-  try {
-    const { gameId } = req.query;
-    if (!gameId) return res.status(400).json({ error:'gameId required' });
-    const data = await fetch365('game/', { gameId }, `game_${gameId}`, 45);
-    res.json(data);
-  } catch(e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── 365SCORES: SEARCH ───────────────────────────────────────────────────────
-app.get('/api/search', async (req, res) => {
-  const { q } = req.query;
-  if (!q || q.trim().length < 2) return res.json({ results:[] });
-
-  const key = `search_${q.toLowerCase().trim()}`;
-  const hit = cache.get(key);
-  if (hit) return res.json(hit);
-
-  try {
-    const r = await http.get('https://webws.365scores.com/web/search/', {
-      params: { appTypeId:5, langId:31, query:q },
-      headers: h365,
-      timeout: 8000
-    });
-    const d = r.data;
-    const results = [
-      ...(d.competitors||[]).slice(0,6).map(t=>({ type:'team', id:t.id, name:t.name, imageVersion:t.imageVersion, country:t.country?.name||'', sportId:t.sportId||1 })),
-      ...(d.athletes||[]).slice(0,6).map(p=>({ type:'player', id:p.id, name:p.name, imageVersion:p.imageVersion, team:p.competitor?.name||'', position:p.position?.name||'', sportId:p.sportId||1 })),
-      ...(d.competitions||[]).slice(0,4).map(c=>({ type:'competition', id:c.id, name:c.name, imageVersion:c.imageVersion, country:c.country?.name||'', sportId:c.sportId||1 }))
-    ];
-    const result = { results };
-    cache.set(key, result, 120);
-    res.json(result);
-  } catch(e) { res.status(500).json({ results:[], error: e.message }); }
-});
-
-// ─── ESPN: STANDINGS (works for all major leagues) ───────────────────────────
-// league format: "soccer/eng.1"  or "basketball/nba"  etc.
-app.get('/api/standings', async (req, res) => {
-  const { league } = req.query;
-  if (!league) return res.status(400).json({ error:'league required' });
-  try {
-    const data = await fetchESPN(`/apis/v2/sports/${league}/standings`, `st_${league}`, 900);
-    res.json(data);
-  } catch(e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── ESPN: TOP SCORERS / LEADERS ─────────────────────────────────────────────
-app.get('/api/leaders', async (req, res) => {
-  const { league } = req.query;
-  if (!league) return res.status(400).json({ error:'league required' });
-  try {
-    // ESPN leaders endpoint
-    const data = await fetchESPN(`/apis/site/v2/sports/${league}/statistics/leaders`, `leaders_${league}`, 1800);
-    res.json(data);
-  } catch(e) {
-    // Fallback: parse top scorers from standings stats
-    try {
-      const st = await fetchESPN(`/apis/v2/sports/${league}/standings`, `st_${league}`, 900);
-      res.json({ fallback: true, standings: st });
-    } catch(e2) { res.status(500).json({ error: e2.message }); }
-  }
-});
-
-// ─── ESPN: TEAM DETAILS ───────────────────────────────────────────────────────
-app.get('/api/team', async (req, res) => {
-  const { league, teamId } = req.query;
-  if (!league || !teamId) return res.status(400).json({ error:'league and teamId required' });
-  try {
-    const data = await fetchESPN(`/apis/site/v2/sports/${league}/teams/${teamId}`, `team_${league}_${teamId}`, 3600);
-    res.json(data);
-  } catch(e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── 365SCORES: PLAYER DETAIL ────────────────────────────────────────────────
-app.get('/api/player', async (req, res) => {
-  try {
-    const { playerId } = req.query;
-    if (!playerId) return res.status(400).json({ error:'playerId required' });
-    const data = await fetch365('player/', { playerId }, `player_${playerId}`, 3600);
-    res.json(data);
-  } catch(e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── IMAGE PROXY (365scores CDN – avoids CORS on some clients) ───────────────
-app.get('/api/img/:type/:id/:version', async (req, res) => {
-  const { type, id, version } = req.params;
-  const folder = { team:'Teams', player:'Players', competition:'Competitions' }[type] || 'Teams';
-  const url = `https://imagecache.365scores.com/image/upload/f_png,w_96,h_96,c_limit/v5/${folder}/${id}/${version}`;
-  try {
-    const r = await http.get(url, { responseType:'arraybuffer', timeout:6000 });
-    res.set('Content-Type','image/png').set('Cache-Control','public,max-age=86400').send(r.data);
-  } catch(_) { res.status(404).send(); }
-});
-
-// ─── SPORT5 NEWS ──────────────────────────────────────────────────────────────
-app.get('/api/news', async (req, res) => {
-  const hit = cache.get('sport5');
-  if (hit) return res.json(hit);
-  try {
-    const r = await http.get('https://www.sport5.co.il/', {
-      headers:{ Accept:'text/html,application/xhtml+xml,*/*;q=0.8' }, timeout:10000
-    });
-    const $ = cheerio.load(r.data);
-    const articles = [];
-    const selectors = ['article','.article-item','.news-item','[class*="ArticleItem"]','[class*="article-card"]','.item-content'];
-    for (const sel of selectors) {
-      $(sel).each((i,el) => {
-        if (articles.length >= 14) return false;
-        const title   = $(el).find('h2,h3,h4,.title,[class*="title"],[class*="Title"]').first().text().trim();
-        const rawLink = $(el).find('a').first().attr('href') || '';
-        const img     = $(el).find('img').first().attr('src') || $(el).find('img').first().attr('data-src') || null;
-        const cat     = $(el).find('[class*="category"],[class*="Category"],.cat').first().text().trim();
-        if (title && title.length > 10)
-          articles.push({ title, link: rawLink.startsWith('http')?rawLink:`https://www.sport5.co.il${rawLink}`, image:img, category:cat });
-      });
-      if (articles.length > 0) break;
-    }
-    if (!articles.length) {
-      $('a').each((_,el) => {
-        if (articles.length >= 14) return false;
-        const title = $(el).text().trim(), href=$(el).attr('href')||'';
-        if (title.length>25 && (href.includes('/articles/')||href.includes('/news/')))
-          articles.push({ title, link:href.startsWith('http')?href:`https://www.sport5.co.il${href}`, image:null, category:'' });
-      });
-    }
-    const result = { articles, fetchedAt: new Date().toISOString() };
-    cache.set('sport5', result, 300);
-    res.json(result);
-  } catch(e) { res.status(500).json({ articles:[], error:e.message }); }
-});
 
 // ─── START ────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`\n  🏆 BetStats → http://localhost:${PORT}\n`));
+app.listen(PORT, () => console.log(`\n  🏀 NBA Stats → http://localhost:${PORT}\n`));
